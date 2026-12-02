@@ -10,7 +10,8 @@ local topic_api = {}
 
 local BASE_URL <const> = "https://qyapi.weixin.qq.com/cgi-bin/aibot/"
 local REQUEST_TIMEOUT_MS <const> = 30000
-local DOWNLOAD_TIMEOUT_MS <const> = 60000
+local CONNECT_TIMEOUT_MS <const> = 10000
+local DOWNLOAD_READ_TIMEOUT_MS <const> = 60000
 local TOKEN_LIFETIME_MS <const> = 86340 * 1000
 local MAX_ERROR_DETAIL <const> = 256
 
@@ -232,6 +233,7 @@ function Client:post(operation, body, token_query, deadline, pre_dispatch)
 		headers = JSON_HEADERS,
 		body = bcn.json.encode(body),
 		timeout_ms = timeout_ms,
+		connect_timeout_ms = math.min(timeout_ms, CONNECT_TIMEOUT_MS),
 		follow_redirects = false,
 	})
 	if not ok then
@@ -415,14 +417,17 @@ function Client:download(item, opts)
 		name = opts.name,
 		kind = opts.kind,
 		media_type = opts.media_type,
-		timeout_ms = DOWNLOAD_TIMEOUT_MS,
+		connect_timeout_ms = CONNECT_TIMEOUT_MS,
+		read_timeout_ms = DOWNLOAD_READ_TIMEOUT_MS,
 		follow_redirects = false,
 	})
 	if not ok then
-		if errors.io_code(result) == "http_status" and values.int(result.status) then
+		local code = errors.io_code(result)
+		if code == "http_status" and values.int(result.status) then
 			error(topic_api.error("download", "http_" .. tostring(result.status)), 0)
 		end
-		error(topic_api.error("download", "transport_failed", self:describe(result)), 0)
+		local kind = code == "timeout" and "timeout" or "transport_failed"
+		error(topic_api.error("download", kind, self:describe(result)), 0)
 	end
 	return result
 end

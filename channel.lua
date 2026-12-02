@@ -16,8 +16,9 @@ local MAX_MARKDOWN_BYTES <const> = 20480
 local MAX_ERROR_DETAIL <const> = 256
 local CONNECT_TIMEOUT_MS <const> = 10000
 local AUTH_TIMEOUT_MS <const> = 10000
+local WS_HEARTBEAT_MS <const> = 20000
 local HEARTBEAT_INTERVAL_MS <const> = 30000
-local MEDIA_TIMEOUT_MS <const> = 60000
+local MEDIA_READ_TIMEOUT_MS <const> = 60000
 local CARD_UPDATE_TIMEOUT_MS <const> = 5000
 
 local APPROVE_KEY <const> = "bcn_approve"
@@ -493,10 +494,14 @@ end
 
 function Channel:authenticate(ws)
 	local subscribe_id = "aibot_subscribe-" .. bcn.uuid.v7()
-	ws:send(outbound.encode_request("aibot_subscribe", subscribe_id, {
+	local send_ok, send_err = pcall(ws.send, ws, outbound.encode_request("aibot_subscribe", subscribe_id, {
 		bot_id = self.bot_id,
 		secret = self.secret,
-	}), false)
+	}), false, AUTH_TIMEOUT_MS)
+	if not send_ok then
+		local kind = errors.io_code(send_err) == "timeout" and "TimeoutError" or "ConnectionError"
+		errors.raise(kind, "WeCom authentication send failed: " .. self:describe(send_err))
+	end
 	local timed_out = false
 	local timer = bcn.timeout(AUTH_TIMEOUT_MS, function()
 		timed_out = true
@@ -536,7 +541,10 @@ function Channel:serve_ws(ws)
 end
 
 function Channel:connect_once()
-	local ok_ws, ws = pcall(websocket.connect, self.websocket_url, { timeout_ms = CONNECT_TIMEOUT_MS })
+	local ok_ws, ws = pcall(websocket.connect, self.websocket_url, {
+		connect_timeout_ms = CONNECT_TIMEOUT_MS,
+		heartbeat_ms = WS_HEARTBEAT_MS,
+	})
 	if not ok_ws then
 		local kind = errors.io_code(ws) == "timeout" and "TimeoutError" or "ConnectionError"
 		errors.raise(kind, self:describe(ws))
@@ -683,14 +691,19 @@ function Channel:request_ws(ws, command, body, timeout_ms, phase)
 		errors.raise_channel("ChannelTimeoutError", "WeCom " .. command .. " acknowledgement timed out",
 			{ phase = phase, delivery = "not_sent" })
 	end
-	local deadline = bcn.monotonic_ms() + math.ceil(timeout_ms)
+	local budget_ms = math.ceil(timeout_ms)
+	local deadline = bcn.monotonic_ms() + budget_ms
 	local request_id = command .. "-" .. bcn.uuid.v7()
 	local entry = { done = false, waiter = nil, deadline = deadline }
 	self.pending_acks[request_id] = entry
-	local send_ok, send_err = pcall(ws.send, ws, outbound.encode_request(command, request_id, body), false)
+	local send_ok, send_err = pcall(ws.send, ws, outbound.encode_request(command, request_id, body), false, budget_ms)
 	if not send_ok then
 		self.pending_acks[request_id] = nil
 		entry.done = true
+		if errors.io_code(send_err) == "timeout" then
+			errors.raise_channel("ChannelTimeoutError", "WeCom " .. command .. " send timed out",
+				{ phase = phase })
+		end
 		errors.raise_channel("ChannelConnectionError",
 			"WeCom " .. command .. " transport failed: " .. self:describe(send_err),
 			{ phase = phase })
@@ -968,18 +981,13 @@ function Channel:request_approval(request, timeout_ms)
 		if not send_ok then
 			error(send_err, 0)
 		end
-		if pending.result ~= nil then
-			return pending.result
-		end
-		local wait_rem = deadline - bcn.monotonic_ms()
-		if wait_rem <= 0 then
-			return nil
-		end
 		local co = coroutine.running()
-		pending.waiter = co
-		bcn.sleep(math.min(wait_rem, bcn.timer_max_delay_ms), co)
-		if pending.waiter == co then
-			pending.waiter = nil
+		while pending.result == nil do
+			pending.waiter = co
+			bcn.wait(co)
+			if pending.waiter == co then
+				pending.waiter = nil
+			end
 		end
 		return pending.result
 	end)
@@ -990,15 +998,6 @@ function Channel:request_approval(request, timeout_ms)
 	end
 	if not ok then
 		error(result, 0)
-	end
-	if result == nil then
-		return {
-			request_id = request_id,
-			decision = "rejected",
-			scope = "once",
-			decided_at_ms = bcn.now(),
-			reason = "timeout",
-		}
 	end
 	return result
 end
@@ -1017,7 +1016,7 @@ function Channel:update_approval_card(ws, frame, pending, decision)
 		template_card = build_approval_card(pending, decision),
 	})
 	bcn.fork(function()
-		local ok, err = pcall(ws.send, ws, payload, false)
+		local ok, err = pcall(ws.send, ws, payload, false, CARD_UPDATE_TIMEOUT_MS)
 		if not ok and not self.stopping then
 			self:publish("channel.approval.edit_failed", { task_id = pending.task_id }, {
 				kind = errors.class(err),
@@ -1308,7 +1307,8 @@ local function materialize_chat_inner(ref, opts)
 		name = "",
 		kind = ref.media_kind,
 		media_type = opts.media_type,
-		timeout_ms = MEDIA_TIMEOUT_MS,
+		connect_timeout_ms = CONNECT_TIMEOUT_MS,
+		read_timeout_ms = MEDIA_READ_TIMEOUT_MS,
 	}
 	if non_empty_str(ref.aeskey) then
 		local key = decode_aes_key(ref.aeskey)
