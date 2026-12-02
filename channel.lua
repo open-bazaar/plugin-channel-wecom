@@ -494,14 +494,10 @@ end
 
 function Channel:authenticate(ws)
 	local subscribe_id = "aibot_subscribe-" .. bcn.uuid.v7()
-	local send_ok, send_err = pcall(ws.send, ws, outbound.encode_request("aibot_subscribe", subscribe_id, {
+	ws:send(outbound.encode_request("aibot_subscribe", subscribe_id, {
 		bot_id = self.bot_id,
 		secret = self.secret,
-	}), false, AUTH_TIMEOUT_MS)
-	if not send_ok then
-		local kind = errors.io_code(send_err) == "timeout" and "TimeoutError" or "ConnectionError"
-		errors.raise(kind, "WeCom authentication send failed: " .. self:describe(send_err))
-	end
+	}), false)
 	local timed_out = false
 	local timer = bcn.timeout(AUTH_TIMEOUT_MS, function()
 		timed_out = true
