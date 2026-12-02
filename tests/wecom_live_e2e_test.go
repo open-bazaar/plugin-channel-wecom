@@ -175,10 +175,14 @@ func (b *wecomBot) download(ctx context.Context, item map[string]any) ([]byte, e
 	return io.ReadAll(resp.Body)
 }
 
+func quoteSegment(s string) string {
+	return strings.ReplaceAll(url.QueryEscape(s), "+", "%20")
+}
+
 func topicProviderThread(botID, topicID, postID string) string {
-	v := "wecom:" + url.PathEscape(botID) + ":topic:" + url.PathEscape(topicID)
+	v := "wecom:" + quoteSegment(botID) + ":topic:" + quoteSegment(topicID)
 	if postID != "" {
-		v += ":post:" + url.PathEscape(postID)
+		v += ":post:" + quoteSegment(postID)
 	}
 	return v
 }
