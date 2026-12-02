@@ -620,7 +620,11 @@ function Channel:read_frames(ws)
 			local pending = self.pending_acks[req_id]
 			if pending ~= nil and not pending.done then
 				pending.done = true
-				pending.frame = frame
+				if pending.deadline ~= nil and bcn.monotonic_ms() >= pending.deadline then
+					pending.timed_out = true
+				else
+					pending.frame = frame
+				end
 				if pending.waiter ~= nil then
 					local w = pending.waiter
 					pending.waiter = nil
@@ -681,7 +685,7 @@ function Channel:request_ws(ws, command, body, timeout_ms, phase)
 	end
 	local deadline = bcn.monotonic_ms() + math.ceil(timeout_ms)
 	local request_id = command .. "-" .. bcn.uuid.v7()
-	local entry = { done = false, waiter = nil }
+	local entry = { done = false, waiter = nil, deadline = deadline }
 	self.pending_acks[request_id] = entry
 	local send_ok, send_err = pcall(ws.send, ws, outbound.encode_request(command, request_id, body), false)
 	if not send_ok then
