@@ -14,6 +14,7 @@ network = [
   "*.qpic.cn",
   "*.wework.qpic.cn",
   "*.wework.qq.com",
+  "*.wxwork.qq.com",
   "*.cos.ap-guangzhou.myqcloud.com",
   "*.cos.ap-shanghai.myqcloud.com",
   "*.cos.ap-beijing.myqcloud.com",
