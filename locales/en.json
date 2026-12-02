@@ -1,0 +1,17 @@
+{
+  "plugin.description": "WeCom smart bots as an agent's channel.",
+  "options.bot_id.description": "The Bot ID of the WeCom smart bot.",
+  "options.secret.description": "The Secret the bot uses for its long connection; secret_env names an environment variable holding it instead.",
+  "options.websocket_url.description": "The WeCom long connection endpoint.",
+  "approval.action.command_execution": "command execution",
+  "approval.action.file_change": "file change",
+  "approval.action.permissions": "permissions",
+  "approval.detail.command": "Command: {{.Value}}",
+  "approval.detail.grant_root": "Grant root: {{.Value}}",
+  "approval.detail.cwd": "Working directory: {{.Value}}",
+  "approval.detail.tool_name": "Tool: {{.Value}}",
+  "approval.detail.tool_input": "Input: {{.Value}}",
+  "approval.detail.permissions": "Permissions: {{.Value}}",
+  "approval.card.status.approved": "Approved",
+  "approval.card.status.rejected": "Rejected"
+}

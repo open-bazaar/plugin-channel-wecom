@@ -1,0 +1,17 @@
+{
+  "plugin.description": "将企业微信智能机器人接入为 Agent 通道。",
+  "options.bot_id.description": "企业微信智能机器人的 Bot ID。",
+  "options.secret.description": "机器人长连接使用的 Secret；也可通过 secret_env 指定保存密钥的环境变量名。",
+  "options.websocket_url.description": "企业微信的长连接地址。",
+  "approval.action.command_execution": "命令执行",
+  "approval.action.file_change": "文件变更",
+  "approval.action.permissions": "权限",
+  "approval.detail.command": "命令：{{.Value}}",
+  "approval.detail.grant_root": "授权根目录：{{.Value}}",
+  "approval.detail.cwd": "工作目录：{{.Value}}",
+  "approval.detail.tool_name": "工具：{{.Value}}",
+  "approval.detail.tool_input": "输入：{{.Value}}",
+  "approval.detail.permissions": "权限：{{.Value}}",
+  "approval.card.status.approved": "已批准",
+  "approval.card.status.rejected": "已拒绝"
+}
