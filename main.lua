@@ -115,7 +115,7 @@ bcn.start {
 		local ok, receipt = pcall(part.send, attempt)
 		if not ok then
 			local upload = part.message == nil
-			return nil, errors.detail(receipt, upload and "upload" or "send", "not_sent")
+			return nil, errors.detail(receipt, upload and "upload" or "send", upload and "not_sent" or "unknown")
 		end
 		return receipt
 	end,

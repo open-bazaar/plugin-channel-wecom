@@ -31,6 +31,28 @@ const (
 	liveWaitTimeout = 180 * time.Second
 )
 
+// wsHeaderCaseTransport preserves RFC 6455 Sec-WebSocket-* header casing for
+// WeCom's openws server, which rejects Go's canonicalized Sec-Websocket-*.
+type wsHeaderCaseTransport struct {
+	base http.RoundTripper
+}
+
+func (t wsHeaderCaseTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	clone := req.Clone(req.Context())
+	for _, pair := range [][2]string{
+		{"Sec-Websocket-Key", "Sec-WebSocket-Key"},
+		{"Sec-Websocket-Version", "Sec-WebSocket-Version"},
+		{"Sec-Websocket-Protocol", "Sec-WebSocket-Protocol"},
+		{"Sec-Websocket-Extensions", "Sec-WebSocket-Extensions"},
+	} {
+		if vals, ok := clone.Header[pair[0]]; ok {
+			delete(clone.Header, pair[0])
+			clone.Header[pair[1]] = vals
+		}
+	}
+	return t.base.RoundTrip(clone)
+}
+
 type wecomBot struct {
 	client *http.Client
 	botID  string
@@ -546,7 +568,9 @@ func TestLiveWeComE2E(t *testing.T) {
 	// 8. Takeover by another WebSocket subscribing as the same bot -> disconnected_event, retry_in_ms=null.
 	beforeTakeover := activeNode.EventCount()
 	dialCtx, dialCancel := context.WithTimeout(context.Background(), 30*time.Second)
-	otherWS, _, err := websocket.Dial(dialCtx, wecomWSURL, nil)
+	otherWS, _, err := websocket.Dial(dialCtx, wecomWSURL, &websocket.DialOptions{
+		HTTPClient: &http.Client{Transport: wsHeaderCaseTransport{base: http.DefaultTransport}},
+	})
 	dialCancel()
 	if err != nil {
 		t.Fatalf("dial takeover websocket: %v", err)

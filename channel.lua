@@ -75,37 +75,8 @@ local function is_disconnected_event(frame)
 	return values.map(ev) and ev.eventtype == "disconnected_event"
 end
 
--- canonical_json produces sorted-key compact JSON matching Python json.dumps(..., sort_keys=True, separators=(",", ":")).
-local function canonical_json(v)
-	if v == nil or v == bcn.json.null then
-		return "null"
-	end
-	local t = type(v)
-	if t == "boolean" or t == "number" or t == "string" then
-		return bcn.json.encode(v)
-	end
-	if values.list(v) then
-		local parts = {}
-		for i = 1, #v do
-			parts[i] = canonical_json(v[i])
-		end
-		return "[" .. table.concat(parts, ",") .. "]"
-	end
-	local keys = {}
-	for k in pairs(v) do
-		keys[#keys + 1] = k
-	end
-	table.sort(keys)
-	local parts = {}
-	for i = 1, #keys do
-		local k = keys[i]
-		parts[i] = bcn.json.encode(k) .. ":" .. canonical_json(v[k])
-	end
-	return "{" .. table.concat(parts, ",") .. "}"
-end
-
 local function content_fingerprint(v)
-	return bcn.sha256(canonical_json(v))
+	return bcn.sha256(bcn.json.encode(v))
 end
 
 local function decode_aes_key(raw)
@@ -267,7 +238,7 @@ function Channel:acquire_send_lock(timeout_ms)
 	self.send_waiters[#self.send_waiters + 1] = waiter
 	local timer
 	if timeout_ms ~= nil then
-		timer = bcn.timeout(timeout_ms, function()
+		timer = bcn.timeout(math.ceil(timeout_ms), function()
 			if not waiter.granted and not waiter.cancelled then
 				waiter.cancelled = true
 				bcn.wakeup(waiter)
@@ -750,7 +721,7 @@ function Channel:request_ws(ws, command, body, timeout_ms, phase)
 		self.pending_acks[request_id] = nil
 		errors.raise_channel("ChannelConnectionError",
 			"WeCom " .. command .. " transport failed: " .. self:describe(send_err),
-			{ phase = phase, delivery = "not_sent" })
+			{ phase = phase })
 	end
 	if not entry.done then
 		bcn.wait(waiter)
@@ -759,18 +730,18 @@ function Channel:request_ws(ws, command, body, timeout_ms, phase)
 	self.pending_acks[request_id] = nil
 	if entry.timed_out then
 		errors.raise_channel("ChannelTimeoutError", "WeCom " .. command .. " acknowledgement timed out",
-			{ phase = phase, delivery = "not_sent" })
+			{ phase = phase })
 	end
 	if entry.err ~= nil then
 		errors.raise_channel("ChannelConnectionError",
 			"WeCom " .. command .. " transport failed: " .. self:describe(entry.err),
-			{ phase = phase, delivery = "not_sent" })
+			{ phase = phase })
 	end
 	local frame = entry.frame
 	local errcode = frame.errcode
 	if not values.int(errcode) then
-		errors.raise_channel("ChannelRejectedError", "WeCom " .. command .. " returned an invalid acknowledgement",
-			{ phase = phase, code = "invalid_ack" })
+		errors.raise_channel("ChannelError", "WeCom " .. command .. " returned an invalid acknowledgement",
+			{ phase = phase, code = "invalid_ack", retryable = true })
 	end
 	if errcode ~= 0 then
 		local errmsg = non_empty_str(frame.errmsg) and (": " .. values.prefix(frame.errmsg, MAX_ERROR_DETAIL)) or ""
@@ -860,10 +831,11 @@ function Channel:prepare_send(request)
 end
 
 function Channel:send_markdown(target_id, target_kind, content, attempt)
+	local deadline = bcn.monotonic_ms() + attempt.timeout_ms
 	local req_id = self:with_sending(attempt.timeout_ms, function(ws)
 		local id = self:request_ws(ws, "aibot_send_msg",
 			outbound.visible_message_body(target_id, target_kind, "markdown", { content = content }),
-			attempt.timeout_ms, "send")
+			deadline - bcn.monotonic_ms(), "send")
 		return id
 	end)
 	return {
@@ -914,10 +886,11 @@ function Channel:upload_ws_attachment(media_ids, index, att, attempt)
 end
 
 function Channel:send_media(media_ids, index, att, target_id, target_kind, attempt)
+	local deadline = bcn.monotonic_ms() + attempt.timeout_ms
 	local req_id = self:with_sending(attempt.timeout_ms, function(ws)
 		local id = self:request_ws(ws, "aibot_send_msg",
 			outbound.visible_message_body(target_id, target_kind, att.media_type, { media_id = media_ids[index] }),
-			attempt.timeout_ms, "send")
+			deadline - bcn.monotonic_ms(), "send")
 		return id
 	end)
 	return {

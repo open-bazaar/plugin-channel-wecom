@@ -391,7 +391,8 @@ function topic.new(workspace, agent_id, bot_id, secret, emit, publish)
 		roots = {},
 		reviews = {},
 		root_threads = {},
-		send_queue = bcn.newqueue(),
+		send_locked = false,
+		send_waiters = {},
 		in_flight = 0,
 		drain_waiter = nil,
 		stopping = true,
@@ -716,19 +717,79 @@ function TopicConversations:emit_content(address, item, provider_id, ev, opts)
 	}))
 end
 
-function TopicConversations:with_sending(fn)
+local function attempt_deadline(attempt)
+	if values.map(attempt) and values.number(attempt.timeout_ms) then
+		return bcn.monotonic_ms() + attempt.timeout_ms
+	end
+	return bcn.monotonic_ms() + 30000
+end
+
+function TopicConversations:acquire_send_lock(deadline)
+	if deadline ~= nil and deadline - bcn.monotonic_ms() <= 0 then
+		return false
+	end
+	if not self.send_locked then
+		self.send_locked = true
+		return true
+	end
+	local waiter = { granted = false, cancelled = false }
+	self.send_waiters[#self.send_waiters + 1] = waiter
+	local timer
+	if deadline ~= nil then
+		local remaining = deadline - bcn.monotonic_ms()
+		if remaining <= 0 then
+			waiter.cancelled = true
+			return false
+		end
+		timer = bcn.timeout(math.ceil(remaining), function()
+			if not waiter.granted and not waiter.cancelled then
+				waiter.cancelled = true
+				bcn.wakeup(waiter)
+			end
+		end)
+	end
+	bcn.wait(waiter)
+	if timer ~= nil then
+		timer.cancel()
+	end
+	return waiter.granted
+end
+
+function TopicConversations:release_send_lock()
+	while #self.send_waiters > 0 do
+		local next_w = table.remove(self.send_waiters, 1)
+		if not next_w.cancelled then
+			next_w.granted = true
+			bcn.wakeup(next_w)
+			return
+		end
+	end
+	self.send_locked = false
+end
+
+function TopicConversations:with_sending(deadline, phase, fn)
 	if self.stopping then
 		errors.raise_channel("ChannelConnectionError", "WeCom channel is stopping",
 			{ phase = "connect", delivery = "not_sent" })
 	end
+	if not self:acquire_send_lock(deadline) then
+		errors.raise_channel("ChannelTimeoutError", "WeCom topic send lock timed out",
+			{ phase = phase, delivery = "not_sent" })
+	end
+	if self.stopping then
+		self:release_send_lock()
+		errors.raise_channel("ChannelConnectionError", "WeCom channel is stopping",
+			{ phase = "connect", delivery = "not_sent" })
+	end
 	self.in_flight = self.in_flight + 1
-	local ok, res = pcall(self.send_queue, fn)
+	local ok, res = pcall(fn)
 	self.in_flight = self.in_flight - 1
 	if self.in_flight == 0 and self.drain_waiter ~= nil then
 		local dw = self.drain_waiter
 		self.drain_waiter = nil
 		bcn.wakeup(dw)
 	end
+	self:release_send_lock()
 	if not ok then
 		error(res, 0)
 	end
@@ -816,8 +877,8 @@ function TopicConversations:prepare(request, address)
 	local operations = {}
 	for index = 1, #prepared do
 		operations[#operations + 1] = {
-			send = function()
-				return self:upload_part(state, index)
+			send = function(attempt)
+				return self:upload_part(state, index, attempt)
 			end,
 			message = nil,
 		}
@@ -828,8 +889,8 @@ function TopicConversations:prepare(request, address)
 		msg.body = batch
 		msg.attachments = is_last and (request.attachments or {}) or {}
 		operations[#operations + 1] = {
-			send = function()
-				return self:send_part(request, state, batch, is_last)
+			send = function(attempt)
+				return self:send_part(request, state, batch, is_last, attempt)
 			end,
 			message = msg,
 		}
@@ -837,10 +898,11 @@ function TopicConversations:prepare(request, address)
 	return operations, prepared
 end
 
-function TopicConversations:upload_part(state, index)
-	return self:with_sending(function()
+function TopicConversations:upload_part(state, index, attempt)
+	local deadline = attempt_deadline(attempt)
+	return self:with_sending(deadline, "upload", function()
 		local att = state.attachments[index]
-		local ok, media_id = pcall(self.upload_media, self, att)
+		local ok, media_id = pcall(self.upload_media, self, att, deadline)
 		if not ok then
 			if errors.is(media_id, "TopicApiError") then
 				error(topic_api.channel_error(media_id, "upload"), 0)
@@ -860,7 +922,7 @@ function TopicConversations:upload_part(state, index)
 	end)
 end
 
-function TopicConversations:upload_media(att)
+function TopicConversations:upload_media(att, deadline)
 	local media_type = att.media_type == "image" and "image" or "file"
 	local init = self.client:call("upload_media_init", {
 		type = media_type,
@@ -868,7 +930,7 @@ function TopicConversations:upload_media(att)
 		total_size = att.size_bytes,
 		total_chunks = att.total_chunks,
 		md5 = att.md5,
-	})
+	}, deadline)
 	if not non_empty_str(init.upload_id) then
 		error(topic_api.error("upload_media_init", "invalid_response"), 0)
 	end
@@ -878,17 +940,18 @@ function TopicConversations:upload_media(att)
 			upload_id = init.upload_id,
 			chunk_index = chunk_index,
 			base64_data = b64,
-		})
+		}, deadline)
 	end
-	local finished = self.client:call("upload_media_finish", { upload_id = init.upload_id })
+	local finished = self.client:call("upload_media_finish", { upload_id = init.upload_id }, deadline)
 	if not non_empty_str(finished.media_id) then
 		error(topic_api.error("upload_media_finish", "invalid_response"), 0)
 	end
 	return finished.media_id
 end
 
-function TopicConversations:send_part(request, state, batch, is_last)
-	return self:with_sending(function()
+function TopicConversations:send_part(request, state, batch, is_last, attempt)
+	local deadline = attempt_deadline(attempt)
+	return self:with_sending(deadline, "send", function()
 		if is_last then
 			for _, item in ipairs(state.files) do
 				batch = batch .. "\n${inline_file:" .. item.placeholder .. "}"
@@ -903,10 +966,11 @@ function TopicConversations:send_part(request, state, batch, is_last)
 			end
 			batch = table.concat(names, "\n")
 		end
+		local should_expose = false
 		local ok, receipt = pcall(function()
 			if state.members == nil then
 				if values.str(request.body) and request.body:find("@", 1, true) then
-					state.members = self.client:members(state.address.topic_id)
+					state.members = self.client:members(state.address.topic_id, deadline)
 				else
 					state.members = {}
 				end
@@ -932,19 +996,19 @@ function TopicConversations:send_part(request, state, batch, is_last)
 			end
 			local provider_id
 			if state.address.post_id == nil then
-				local res = self.client:call("topic/send_post", payload)
+				local res = self.client:call("topic/send_post", payload, deadline)
 				if not non_empty_str(res.post_id) then
 					error(topic_api.error("topic/send_post", "invalid_response"), 0)
 				end
 				state.address = identity.topic(state.address.bot_id, state.address.topic_id, res.post_id)
 				provider_id = identity.post_message_id(res.post_id)
-				self:expose_post(state, provider_id, batch, is_last)
+				should_expose = true
 			else
 				payload.post_id = state.address.post_id
 				if state.parent_reply_id ~= nil then
 					payload.parent_reply_id = state.parent_reply_id
 				end
-				local res = self.client:call("topic/send_reply", payload)
+				local res = self.client:call("topic/send_reply", payload, deadline)
 				if not non_empty_str(res.reply_id) then
 					error(topic_api.error("topic/send_reply", "invalid_response"), 0)
 				end
@@ -962,6 +1026,12 @@ function TopicConversations:send_part(request, state, batch, is_last)
 			end
 			errors.raise_channel("ChannelRejectedError", errors.message(receipt),
 				{ phase = "send", code = "invalid_message" })
+		end
+		if should_expose then
+			local exp_ok, exp_err = pcall(self.expose_post, self, state, receipt.provider_message_id, batch, is_last)
+			if not exp_ok then
+				bcn.log.warning("WeCom topic local post exposure failed: %s", errors.message(exp_err))
+			end
 		end
 		return receipt
 	end)

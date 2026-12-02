@@ -15,13 +15,14 @@ local TOKEN_LIFETIME_MS = 86340 * 1000
 local MAX_ERROR_DETAIL = 256
 
 local TRANSIENT_CODES = {
+	timeout = true,
 	connection_failed = true,
 	transport_failed = true,
 	http_408 = true,
 	http_429 = true,
 }
 
-function topic_api.error(operation, code, detail)
+function topic_api.error(operation, code, detail, not_sent)
 	local reason = string.format("WeCom %s failed (%s)", operation, tostring(code))
 	local msg = (values.str(detail) and detail ~= "") and (reason .. ": " .. detail) or reason
 	local transient = TRANSIENT_CODES[code] == true or (values.str(code) and values.starts(code, "http_5"))
@@ -29,6 +30,7 @@ function topic_api.error(operation, code, detail)
 		operation = operation,
 		code = code,
 		transient = transient,
+		not_sent = not_sent == true,
 	})
 end
 
@@ -37,11 +39,22 @@ function topic_api.channel_error(err, phase)
 		return err
 	end
 	if errors.is(err, "TopicApiError") then
+		local delivery = err.not_sent and "not_sent" or nil
 		if err.code == "http_429" then
 			return errors.channel("ChannelRateLimitError", err.message, { phase = phase, code = tostring(err.code) })
 		end
-		if err.transient then
+		if err.code == "timeout" then
+			return errors.channel("ChannelTimeoutError", err.message, { phase = phase, delivery = delivery })
+		end
+		if err.code == "client_closed" then
 			return errors.channel("ChannelConnectionError", err.message, { phase = phase, delivery = "not_sent" })
+		end
+		if err.code == "invalid_response" then
+			return errors.channel("ChannelError", err.message,
+				{ phase = phase, code = "invalid_response", retryable = true, delivery = delivery })
+		end
+		if err.transient then
+			return errors.channel("ChannelConnectionError", err.message, { phase = phase, delivery = delivery })
 		end
 		return errors.channel("ChannelRejectedError", err.message, { phase = phase, code = tostring(err.code) })
 	end
@@ -181,10 +194,22 @@ function Client:describe(err)
 	return msg ~= "" and (cls .. ": " .. msg) or cls
 end
 
-function Client:post(operation, body, token)
-	if self.closed then
-		error(topic_api.error("request", "client_closed"), 0)
+function Client:remaining_timeout_ms(operation, deadline)
+	if deadline == nil then
+		return REQUEST_TIMEOUT_MS
 	end
+	local remaining = deadline - bcn.monotonic_ms()
+	if remaining <= 0 then
+		error(topic_api.error(operation, "timeout", "attempt deadline exceeded", true), 0)
+	end
+	return math.min(REQUEST_TIMEOUT_MS, math.ceil(remaining))
+end
+
+function Client:post(operation, body, token, deadline, pre_dispatch)
+	if self.closed then
+		error(topic_api.error("request", "client_closed", nil, true), 0)
+	end
+	local timeout_ms = self:remaining_timeout_ms(operation, deadline)
 	local url = BASE_URL .. operation
 	if token ~= nil then
 		url = url .. "?" .. bcn.url.query_encode({ access_token = token })
@@ -194,23 +219,24 @@ function Client:post(operation, body, token)
 		url = url,
 		headers = { ["Content-Type"] = "application/json" },
 		body = bcn.json.encode(body),
-		timeout_ms = REQUEST_TIMEOUT_MS,
+		timeout_ms = timeout_ms,
 		follow_redirects = false,
 	})
 	if not ok then
 		local code = errors.io_code(resp)
-		local kind = (code == "timeout" or code == "transport") and "connection_failed" or "transport_failed"
-		error(topic_api.error(operation, kind, self:describe(resp)), 0)
+		local kind = code == "timeout" and "timeout"
+			or (code == "transport" and "connection_failed" or "transport_failed")
+		error(topic_api.error(operation, kind, self:describe(resp), pre_dispatch == true), 0)
 	end
 	if resp.status ~= 200 then
-		error(topic_api.error(operation, "http_" .. tostring(resp.status)), 0)
+		error(topic_api.error(operation, "http_" .. tostring(resp.status), nil, pre_dispatch == true), 0)
 	end
 	local decoded_ok, decoded = pcall(bcn.json.decode, resp.body)
 	if not decoded_ok or not values.map(decoded) or not values.int(decoded.errcode) then
-		error(topic_api.error(operation, "invalid_response"), 0)
+		error(topic_api.error(operation, "invalid_response", nil, pre_dispatch == true), 0)
 	end
 	if decoded.errcode ~= 0 then
-		error(topic_api.error(operation, decoded.errcode), 0)
+		error(topic_api.error(operation, decoded.errcode, nil, true), 0)
 	end
 	return decoded
 end
@@ -224,18 +250,21 @@ function Client:refresh_token()
 		time = timestamp,
 		nonce = nonce,
 		signature = signature,
-	}, nil)
+	}, nil, nil, true)
 	if not non_empty_str(res.access_token) then
-		error(topic_api.error("get_token", "invalid_response"), 0)
+		error(topic_api.error("get_token", "invalid_response", nil, true), 0)
 	end
 	self.token = res.access_token
 	self.expires_at_ms = bcn.monotonic_ms() + TOKEN_LIFETIME_MS
 	return self.token
 end
 
-function Client:access_token()
+function Client:access_token(deadline)
 	if self.token ~= nil and bcn.monotonic_ms() < self.expires_at_ms then
 		return self.token
+	end
+	if deadline ~= nil and deadline - bcn.monotonic_ms() <= 0 then
+		error(topic_api.error("get_token", "timeout", "attempt deadline exceeded", true), 0)
 	end
 	if not self.refreshing then
 		self.refreshing = true
@@ -245,17 +274,41 @@ function Client:access_token()
 			local waiters = self.refresh_waiters
 			self.refresh_waiters = {}
 			for _, w in ipairs(waiters) do
-				w.done = true
-				w.ok = ok
-				w.res = res
-				bcn.wakeup(w)
+				if not w.done then
+					w.done = true
+					w.ok = ok
+					w.res = res
+					bcn.wakeup(w)
+				end
 			end
 		end)
 	end
-	local waiter = { done = false }
+	local waiter = { done = false, timed_out = false }
 	self.refresh_waiters[#self.refresh_waiters + 1] = waiter
+	local timer
+	if deadline ~= nil then
+		local remaining = deadline - bcn.monotonic_ms()
+		if remaining <= 0 then
+			waiter.done = true
+			waiter.timed_out = true
+		else
+			timer = bcn.timeout(math.ceil(remaining), function()
+				if not waiter.done then
+					waiter.done = true
+					waiter.timed_out = true
+					bcn.wakeup(waiter)
+				end
+			end)
+		end
+	end
 	if not waiter.done then
 		bcn.wait(waiter)
+	end
+	if timer ~= nil then
+		timer.cancel()
+	end
+	if waiter.timed_out then
+		error(topic_api.error("get_token", "timeout", "attempt deadline exceeded", true), 0)
 	end
 	if not waiter.ok then
 		error(waiter.res, 0)
@@ -263,9 +316,9 @@ function Client:access_token()
 	return waiter.res
 end
 
-function Client:call(operation, body)
-	local token = self:access_token()
-	return self:post(operation, body, token)
+function Client:call(operation, body, deadline, pre_dispatch)
+	local token = self:access_token(deadline)
+	return self:post(operation, body, token, deadline, pre_dispatch)
 end
 
 function Client:post_item(topic_id, post_id)
@@ -314,7 +367,7 @@ function Client:reply_item(topic_id, post_id, reply_id)
 	error(topic_api.error("topic/get_reply_list", "reply_unavailable"), 0)
 end
 
-function Client:members(topic_id)
+function Client:members(topic_id, deadline)
 	local members = {}
 	local cursor = ""
 	while true do
@@ -322,14 +375,14 @@ function Client:members(topic_id)
 			topic_id = topic_id,
 			cursor = cursor,
 			limit = 200,
-		})
+		}, deadline, true)
 		if not values.list(page.member_list) then
-			error(topic_api.error("topic/get_topic_member_list", "invalid_response"), 0)
+			error(topic_api.error("topic/get_topic_member_list", "invalid_response", nil, true), 0)
 		end
 		for _, raw in ipairs(page.member_list) do
 			local m = topic_api.parse_member(raw)
 			if m == nil then
-				error(topic_api.error("topic/get_topic_member_list", "invalid_response"), 0)
+				error(topic_api.error("topic/get_topic_member_list", "invalid_response", nil, true), 0)
 			end
 			members[#members + 1] = m
 		end
@@ -337,10 +390,10 @@ function Client:members(topic_id)
 			return members
 		end
 		if not non_empty_str(page.next_cursor) then
-			error(topic_api.error("topic/get_topic_member_list", "invalid_response"), 0)
+			error(topic_api.error("topic/get_topic_member_list", "invalid_response", nil, true), 0)
 		end
 		if page.next_cursor == cursor then
-			error(topic_api.error("topic/get_topic_member_list", "repeated_cursor"), 0)
+			error(topic_api.error("topic/get_topic_member_list", "repeated_cursor", nil, true), 0)
 		end
 		cursor = page.next_cursor
 	end
