@@ -666,7 +666,11 @@ func TestLiveWeComE2E(t *testing.T) {
 		t.Fatalf("direct reply parent_reply_id = %v, want %v", directAns["parent_reply_id"], directAsked["reply_id"])
 	}
 
-	// 10b. Quoted reply referencing offlineOrig (genuinely absent from local DB -> proves topic/get_reply_list backfill).
+	// 10b. Quoted reply referencing offlineOrig.
+	// WeCom may replay the offline reply over WebSocket on reconnect (persisting it once with
+	// notifies_runtime=true), in which case bcn deduplicates the subsequent quiet backfill.
+	// Assert the quiet channel.received emitted by topic/get_reply_list backfill, confirm the
+	// original reply is persisted on this node, and verify the quoted content is echoed back.
 	beforeQuote := activeNode.EventCount()
 	if _, err := driver.call(context.Background(), "topic/send_reply", map[string]any{
 		"topic_id":        topicID,
@@ -677,14 +681,22 @@ func TestLiveWeComE2E(t *testing.T) {
 		t.Fatalf("driver send quote: %v", err)
 	}
 	if _, err := activeNode.WaitEvent(liveWaitTimeout, beforeQuote, func(ev bcnacceptance.AuditEvent) bool {
+		if ev.Name != "channel.received" {
+			return false
+		}
+		notifies, ok := ev.Payload["notifies_runtime"].(bool)
+		return ok && !notifies && strings.Contains(fmt.Sprint(ev.Payload["body"]), quoteMarker+" offline original")
+	}); err != nil {
+		t.Fatalf("wait offline quoted backfill received: %v\n%s", err, activeNode.LogText())
+	}
+	if _, err := activeNode.WaitEvent(liveWaitTimeout, 0, func(ev bcnacceptance.AuditEvent) bool {
 		if ev.Name != "channel.inbound.persisted" {
 			return false
 		}
 		meta := nestedMap(ev.Payload, "metadata")
-		notifies, ok := meta["notifies_runtime"].(bool)
-		return ok && !notifies && strings.Contains(fmt.Sprint(meta["text"]), quoteMarker+" offline original")
+		return strings.Contains(fmt.Sprint(meta["text"]), quoteMarker+" offline original")
 	}); err != nil {
-		t.Fatalf("wait offline quoted backfill persisted: %v\n%s", err, activeNode.LogText())
+		t.Fatalf("wait offline original persisted: %v\n%s", err, activeNode.LogText())
 	}
 	waitReplied(postID, func(item map[string]any) bool {
 		return fmt.Sprint(item["content"]) == quoteMarker+" offline original"
