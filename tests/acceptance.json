@@ -1,0 +1,26 @@
+{
+  "openings": [
+    "root"
+  ],
+  "scenarios": [
+    "reply",
+    "long-message",
+    "attachment-out",
+    "topic-inheritance",
+    "direct-secret",
+    "attachment-file",
+    "quote-backfill",
+    "disconnect"
+  ],
+  "unavailable": {
+    "attachment-png": "This fixture uses the real Topics API; encrypted chat images need a human chat sender.",
+    "attachment-jpeg": "This fixture uses the real Topics API; encrypted chat images need a human chat sender.",
+    "topic-reply": "Peer bots cannot drive replies to arbitrary peer-owned posts; replies to a tested-bot-owned post are covered by reply.",
+    "edit": "The Topics driver cannot edit incoming messages as a human sender.",
+    "dm": "Ordinary DM/group chat requires a human sender; this fixture uses Topics.",
+    "quote": "Covered by the stronger quote-backfill scenario.",
+    "reconnect": "The configured fault is another client taking over the bot connection; that is a terminal disconnect.",
+    "card-display": "Template cards belong to ordinary chat, unavailable through this Topics driver.",
+    "card-action": "Template-card button clicks require a real user in ordinary chat."
+  }
+}
