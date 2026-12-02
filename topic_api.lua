@@ -8,11 +8,13 @@ local values = require "values"
 
 local topic_api = {}
 
-local BASE_URL = "https://qyapi.weixin.qq.com/cgi-bin/aibot/"
-local REQUEST_TIMEOUT_MS = 30000
-local DOWNLOAD_TIMEOUT_MS = 60000
-local TOKEN_LIFETIME_MS = 86340 * 1000
-local MAX_ERROR_DETAIL = 256
+local BASE_URL <const> = "https://qyapi.weixin.qq.com/cgi-bin/aibot/"
+local REQUEST_TIMEOUT_MS <const> = 30000
+local DOWNLOAD_TIMEOUT_MS <const> = 60000
+local TOKEN_LIFETIME_MS <const> = 86340 * 1000
+local MAX_ERROR_DETAIL <const> = 256
+
+local JSON_HEADERS = { ["Content-Type"] = "application/json" }
 
 local TRANSIENT_CODES = {
 	timeout = true,
@@ -86,12 +88,16 @@ function topic_api.parse_member(raw)
 end
 
 local function parse_downloads(raw)
-	local out = {}
-	if not values.list(raw) then
-		return out
+	if not values.list(raw) or #raw == 0 then
+		return values.EMPTY
 	end
-	for _, item in ipairs(raw) do
+	local out
+	for i = 1, #raw do
+		local item = raw[i]
 		if values.map(item) and non_empty_str(item.download_url) then
+			if out == nil then
+				out = {}
+			end
 			out[#out + 1] = {
 				download_url = item.download_url,
 				cookie_name = values.str(item.cookie_name) and item.cookie_name or "",
@@ -99,16 +105,20 @@ local function parse_downloads(raw)
 			}
 		end
 	end
-	return out
+	return out or values.EMPTY
 end
 
 local function parse_inline_files(raw)
-	local out = {}
-	if not values.list(raw) then
-		return out
+	if not values.list(raw) or #raw == 0 then
+		return values.EMPTY
 	end
-	for _, item in ipairs(raw) do
+	local out
+	for i = 1, #raw do
+		local item = raw[i]
 		if values.map(item) and non_empty_str(item.download_url) and non_empty_str(item.placeholder) and non_empty_str(item.file_name) then
+			if out == nil then
+				out = {}
+			end
 			out[#out + 1] = {
 				download_url = item.download_url,
 				cookie_name = values.str(item.cookie_name) and item.cookie_name or "",
@@ -118,23 +128,27 @@ local function parse_inline_files(raw)
 			}
 		end
 	end
-	return out
+	return out or values.EMPTY
 end
 
 local function parse_mentions(raw)
-	local out = {}
-	if not values.list(raw) then
-		return out
+	if not values.list(raw) or #raw == 0 then
+		return values.EMPTY
 	end
-	for _, item in ipairs(raw) do
+	local out
+	for i = 1, #raw do
+		local item = raw[i]
 		if values.map(item) and non_empty_str(item.placeholder) then
 			local member = topic_api.parse_member(item.member)
 			if member ~= nil then
+				if out == nil then
+					out = {}
+				end
 				out[#out + 1] = { placeholder = item.placeholder, member = member }
 			end
 		end
 	end
-	return out
+	return out or values.EMPTY
 end
 
 local function parse_content(raw)
@@ -166,6 +180,7 @@ function topic_api.new(bot_id, secret)
 		bot_id = bot_id,
 		secret = secret,
 		token = nil,
+		token_query = nil,
 		expires_at_ms = 0,
 		refreshing = false,
 		refresh_waiters = {},
@@ -205,19 +220,16 @@ function Client:remaining_timeout_ms(operation, deadline)
 	return math.min(REQUEST_TIMEOUT_MS, math.ceil(remaining))
 end
 
-function Client:post(operation, body, token, deadline, pre_dispatch)
+function Client:post(operation, body, token_query, deadline, pre_dispatch)
 	if self.closed then
 		error(topic_api.error("request", "client_closed", nil, true), 0)
 	end
 	local timeout_ms = self:remaining_timeout_ms(operation, deadline)
-	local url = BASE_URL .. operation
-	if token ~= nil then
-		url = url .. "?" .. bcn.url.query_encode({ access_token = token })
-	end
+	local url = token_query ~= nil and (BASE_URL .. operation .. token_query) or (BASE_URL .. operation)
 	local ok, resp = pcall(http.request, {
 		method = "POST",
 		url = url,
-		headers = { ["Content-Type"] = "application/json" },
+		headers = JSON_HEADERS,
 		body = bcn.json.encode(body),
 		timeout_ms = timeout_ms,
 		follow_redirects = false,
@@ -255,6 +267,7 @@ function Client:refresh_token()
 		error(topic_api.error("get_token", "invalid_response", nil, true), 0)
 	end
 	self.token = res.access_token
+	self.token_query = "?" .. bcn.url.query_encode({ access_token = res.access_token })
 	self.expires_at_ms = bcn.monotonic_ms() + TOKEN_LIFETIME_MS
 	return self.token
 end
@@ -273,41 +286,34 @@ function Client:access_token(deadline)
 			self.refreshing = false
 			local waiters = self.refresh_waiters
 			self.refresh_waiters = {}
-			for _, w in ipairs(waiters) do
+			for i = 1, #waiters do
+				local w = waiters[i]
 				if not w.done then
 					w.done = true
 					w.ok = ok
 					w.res = res
-					bcn.wakeup(w)
+					bcn.wakeup(w.co)
 				end
 			end
 		end)
 	end
-	local waiter = { done = false, timed_out = false }
+	local co = coroutine.running()
+	local waiter = { co = co, done = false }
 	self.refresh_waiters[#self.refresh_waiters + 1] = waiter
-	local timer
-	if deadline ~= nil then
-		local remaining = deadline - bcn.monotonic_ms()
-		if remaining <= 0 then
-			waiter.done = true
-			waiter.timed_out = true
+	if not waiter.done then
+		if deadline ~= nil then
+			local remaining = deadline - bcn.monotonic_ms()
+			if remaining <= 0 then
+				waiter.done = true
+				error(topic_api.error("get_token", "timeout", "attempt deadline exceeded", true), 0)
+			end
+			bcn.sleep(math.min(math.ceil(remaining), bcn.timer_max_delay_ms), co)
 		else
-			timer = bcn.timeout(math.ceil(remaining), function()
-				if not waiter.done then
-					waiter.done = true
-					waiter.timed_out = true
-					bcn.wakeup(waiter)
-				end
-			end)
+			bcn.wait(co)
 		end
 	end
 	if not waiter.done then
-		bcn.wait(waiter)
-	end
-	if timer ~= nil then
-		timer.cancel()
-	end
-	if waiter.timed_out then
+		waiter.done = true
 		error(topic_api.error("get_token", "timeout", "attempt deadline exceeded", true), 0)
 	end
 	if not waiter.ok then
@@ -317,8 +323,8 @@ function Client:access_token(deadline)
 end
 
 function Client:call(operation, body, deadline, pre_dispatch)
-	local token = self:access_token(deadline)
-	return self:post(operation, body, token, deadline, pre_dispatch)
+	self:access_token(deadline)
+	return self:post(operation, body, self.token_query, deadline, pre_dispatch)
 end
 
 function Client:post_item(topic_id, post_id)
@@ -370,12 +376,10 @@ end
 function Client:members(topic_id, deadline)
 	local members = {}
 	local cursor = ""
+	local body = { topic_id = topic_id, cursor = "", limit = 200 }
 	while true do
-		local page = self:call("topic/get_topic_member_list", {
-			topic_id = topic_id,
-			cursor = cursor,
-			limit = 200,
-		}, deadline, true)
+		body.cursor = cursor
+		local page = self:call("topic/get_topic_member_list", body, deadline, true)
 		if not values.list(page.member_list) then
 			error(topic_api.error("topic/get_topic_member_list", "invalid_response", nil, true), 0)
 		end

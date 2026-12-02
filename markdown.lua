@@ -5,9 +5,8 @@ local values = require "values"
 
 local markdown = {}
 
-local function is_space_byte(b)
-	return b == 32 or (b >= 9 and b <= 13) or (b >= 28 and b <= 31)
-end
+local space_width_at = values.space_width_at
+local space_width_before = values.space_width_before
 
 local function is_crlf(b)
 	return b == 10 or b == 13
@@ -57,16 +56,24 @@ local function advance_fence_slice(fence, text, from_byte, to_byte, initial_line
 			and (ends_crlf or (last_line and terminal_line_complete))
 		if complete then
 			local s_start = line_start
-			while s_start <= line_end and is_space_byte(text:byte(s_start)) do
-				s_start = s_start + 1
+			while s_start <= line_end do
+				local sw = space_width_at(text, s_start, line_end)
+				if sw == 0 then
+					break
+				end
+				s_start = s_start + sw
 			end
 			if s_start <= line_end then
 				local first_byte = text:byte(s_start)
 				if fence == nil then
 					if first_byte == 96 or first_byte == 126 then -- '`' or '~'
 						local s_end = line_end
-						while s_end > s_start and is_space_byte(text:byte(s_end)) do
-							s_end = s_end - 1
+						while s_end > s_start do
+							local sw = space_width_before(text, s_end, s_start)
+							if sw == 0 then
+								break
+							end
+							s_end = s_end - sw
 						end
 						local marker_end = s_start
 						while marker_end <= s_end and text:byte(marker_end) == first_byte do
@@ -77,7 +84,7 @@ local function advance_fence_slice(fence, text, from_byte, to_byte, initial_line
 							local has_backtick = first_byte == 96 and text:find("`", marker_end, true)
 							if not has_backtick or has_backtick > s_end then
 								fence = {
-									marker = string.rep(string.char(first_byte), marker_len),
+									marker = text:sub(s_start, marker_end - 1),
 									opening = text:sub(s_start, s_end),
 								}
 							end
@@ -90,8 +97,12 @@ local function advance_fence_slice(fence, text, from_byte, to_byte, initial_line
 					end
 					if marker_end - s_start >= #fence.marker then
 						local rest = marker_end
-						while rest <= line_end and is_space_byte(text:byte(rest)) do
-							rest = rest + 1
+						while rest <= line_end do
+							local sw = space_width_at(text, rest, line_end)
+							if sw == 0 then
+								break
+							end
+							rest = rest + sw
 						end
 						if rest > line_end then
 							fence = nil
@@ -116,7 +127,8 @@ end
 
 local function preferred_boundary_byte(text, min_byte, end_byte)
 	local last_byte = end_byte - 1
-	for _, sep in ipairs({ "\n\n", "\n" }) do
+	for i = 1, 2 do
+		local sep = i == 1 and "\n\n" or "\n"
 		local last_at
 		local from = min_byte
 		while true do
@@ -132,7 +144,7 @@ local function preferred_boundary_byte(text, min_byte, end_byte)
 		end
 	end
 	for pos = last_byte, min_byte, -1 do
-		if is_space_byte(text:byte(pos)) then
+		if space_width_before(text, pos, min_byte) > 0 then
 			return pos + 1
 		end
 	end
@@ -154,6 +166,14 @@ local function prev_char(text, pos, min_pos)
 	return p
 end
 
+local function midpoint_byte(text, valid_utf8, cursor, end_byte)
+	if valid_utf8 then
+		local seg_cp = utf8.len(text, cursor, end_byte - 1)
+		return utf8.offset(text, math.max(1, seg_cp // 2) + 1, cursor) or end_byte
+	end
+	return utf8_floor(text, cursor + math.max(1, (end_byte - cursor) // 2), cursor)
+end
+
 function markdown.split(text, limit)
 	if not values.int(limit) or limit <= 0 then
 		errors.raise("ValueError", "limit must be positive")
@@ -162,6 +182,7 @@ function markdown.split(text, limit)
 	if text_len == 0 then
 		return { text }
 	end
+	local valid_utf8 = utf8.len(text) ~= nil
 
 	local chunks = {}
 	local cursor = 1
@@ -202,7 +223,7 @@ function markdown.split(text, limit)
 		end
 
 		if end_byte <= text_len then
-			local min_byte = utf8_floor(text, cursor + math.max(1, (end_byte - cursor) // 2), cursor)
+			local min_byte = midpoint_byte(text, valid_utf8, cursor, end_byte)
 			local pref = preferred_boundary_byte(text, min_byte, end_byte)
 			if pref ~= nil and pref > cursor then
 				local pref_term = pref <= text_len and text:byte(pref) or nil

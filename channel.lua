@@ -12,17 +12,17 @@ local values = require "values"
 
 local channel = {}
 
-local MAX_MARKDOWN_BYTES = 20480
-local MAX_ERROR_DETAIL = 256
-local CONNECT_TIMEOUT_MS = 10000
-local AUTH_TIMEOUT_MS = 10000
-local HEARTBEAT_INTERVAL_MS = 30000
-local MEDIA_TIMEOUT_MS = 60000
-local CARD_UPDATE_TIMEOUT_MS = 5000
+local MAX_MARKDOWN_BYTES <const> = 20480
+local MAX_ERROR_DETAIL <const> = 256
+local CONNECT_TIMEOUT_MS <const> = 10000
+local AUTH_TIMEOUT_MS <const> = 10000
+local HEARTBEAT_INTERVAL_MS <const> = 30000
+local MEDIA_TIMEOUT_MS <const> = 60000
+local CARD_UPDATE_TIMEOUT_MS <const> = 5000
 
-local APPROVE_KEY = "bcn_approve"
-local REJECT_KEY = "bcn_reject"
-local RESOLVED_KEY = "bcn_resolved"
+local APPROVE_KEY <const> = "bcn_approve"
+local REJECT_KEY <const> = "bcn_reject"
+local RESOLVED_KEY <const> = "bcn_resolved"
 
 local KNOWN_ACTIONS = {
 	command_execution = true,
@@ -45,6 +45,12 @@ local CALLBACK_COMMANDS = {
 	aibot_event_callback = true,
 	aibot_topic_event_callback = true,
 }
+
+local UNKNOWN_SENDER = { name = "unknown", kind = "unknown" }
+local UNKNOWN_METADATA = { sender_kind = "unknown" }
+-- Scratch ping envelope encoded synchronously by bcn.json.encode and cleared before yielding.
+local PING_HEADERS = { req_id = "" }
+local PING_FRAME = { cmd = "ping", headers = PING_HEADERS }
 
 local function copy(t)
 	local out = {}
@@ -135,25 +141,26 @@ local Channel = {}
 Channel.__index = Channel
 
 function channel.new(input, bot_id, secret, websocket_url)
+	local agent = bcn.instance.agent
 	local self = setmetatable({
 		input = input,
 		bot_id = bot_id,
 		secret = secret,
 		websocket_url = websocket_url,
-		agent_addr = ".agent." .. bcn.instance.agent,
+		agent_addr = ".agent." .. agent,
+		audit_ctx = { agent_id = agent, channel = "wecom" },
+		identity_table = { id = bot_id },
 		running = false,
 		stopping = false,
 		ready = false,
 		degraded = false,
 		startup_finished = false,
 		startup_error = nil,
-		startup_waiter = nil,
+		startup_co = nil,
 		ws = nil,
 		heartbeat_ack = "",
-		hb_waiter = nil,
-		hb_timer = nil,
-		sleep_waiter = nil,
-		sleep_timer = nil,
+		hb_co = nil,
+		sleep_co = nil,
 		network_attempt = 0,
 		auth_attempt = 0,
 		send_locked = false,
@@ -161,7 +168,7 @@ function channel.new(input, bot_id, secret, websocket_url)
 		pending_acks = {},
 		pending_approvals = {},
 		approval_by_request = {},
-		frames = { head = 1, tail = 0 },
+		frames = { head = 1, tail = 0, ws = {}, frame = {} },
 		frame_waiter = nil,
 		topics = nil,
 	}, Channel)
@@ -181,10 +188,7 @@ function channel.new(input, bot_id, secret, websocket_url)
 end
 
 function Channel:publish(event_name, payload, err)
-	bcn.audit.publish(event_name, {
-		agent_id = bcn.instance.agent,
-		channel = "wecom",
-	}, payload, nil, err)
+	bcn.audit.publish(event_name, self.audit_ctx, payload, nil, err)
 end
 
 function Channel:deliver(message)
@@ -202,7 +206,7 @@ function Channel:describe(err)
 end
 
 function Channel:get_identity()
-	return { id = self.bot_id }
+	return self.identity_table
 end
 
 function Channel:backfill_provider_thread_id(provider_thread_id)
@@ -234,20 +238,16 @@ function Channel:acquire_send_lock(timeout_ms)
 	if timeout_ms ~= nil and timeout_ms <= 0 then
 		return false
 	end
-	local waiter = { granted = false, cancelled = false }
+	local co = coroutine.running()
+	local waiter = { co = co, granted = false, cancelled = false }
 	self.send_waiters[#self.send_waiters + 1] = waiter
-	local timer
 	if timeout_ms ~= nil then
-		timer = bcn.timeout(math.ceil(timeout_ms), function()
-			if not waiter.granted and not waiter.cancelled then
-				waiter.cancelled = true
-				bcn.wakeup(waiter)
-			end
-		end)
-	end
-	bcn.wait(waiter)
-	if timer ~= nil then
-		timer.cancel()
+		bcn.sleep(math.min(math.ceil(timeout_ms), bcn.timer_max_delay_ms), co)
+		if not waiter.granted then
+			waiter.cancelled = true
+		end
+	else
+		bcn.wait(co)
 	end
 	return waiter.granted
 end
@@ -257,26 +257,28 @@ function Channel:release_send_lock()
 		local next_w = table.remove(self.send_waiters, 1)
 		if not next_w.cancelled then
 			next_w.granted = true
-			bcn.wakeup(next_w)
+			bcn.wakeup(next_w.co)
 			return
 		end
 	end
 	self.send_locked = false
 end
 
-function Channel:with_sending(timeout_ms, fn)
+local function with_sending_inner(self, fn, ...)
+	local ws = self.ws
+	if self.stopping or ws == nil or not self.ready then
+		errors.raise_channel("ChannelConnectionError", "WeCom connection is unavailable",
+			{ phase = "connect", delivery = "not_sent" })
+	end
+	return fn(self, ws, ...)
+end
+
+function Channel:with_sending(timeout_ms, fn, ...)
 	if not self:acquire_send_lock(timeout_ms) then
 		errors.raise_channel("ChannelTimeoutError", "WeCom send lock timed out",
 			{ phase = "connect", delivery = "not_sent" })
 	end
-	local ok, res = pcall(function()
-		local ws = self.ws
-		if self.stopping or ws == nil or not self.ready then
-			errors.raise_channel("ChannelConnectionError", "WeCom connection is unavailable",
-				{ phase = "connect", delivery = "not_sent" })
-		end
-		return fn(ws)
-	end)
+	local ok, res = pcall(with_sending_inner, self, fn, ...)
 	self:release_send_lock()
 	if not ok then
 		error(res, 0)
@@ -292,36 +294,26 @@ function Channel:signal_startup(err)
 	if err ~= nil then
 		self.startup_error = err
 	end
-	local w = self.startup_waiter
-	if w ~= nil then
-		self.startup_waiter = nil
-		bcn.wakeup(w)
+	local co = self.startup_co
+	if co ~= nil then
+		self.startup_co = nil
+		bcn.wakeup(co)
 	end
 end
 
 function Channel:cancel_sleep()
-	local timer = self.sleep_timer
-	local waiter = self.sleep_waiter
-	self.sleep_timer = nil
-	self.sleep_waiter = nil
-	if timer ~= nil then
-		timer.cancel()
-	end
-	if waiter ~= nil then
-		bcn.wakeup(waiter)
+	local co = self.sleep_co
+	if co ~= nil then
+		self.sleep_co = nil
+		bcn.wakeup(co)
 	end
 end
 
 function Channel:cancel_heartbeat()
-	local timer = self.hb_timer
-	local waiter = self.hb_waiter
-	self.hb_timer = nil
-	self.hb_waiter = nil
-	if timer ~= nil then
-		timer.cancel()
-	end
-	if waiter ~= nil then
-		bcn.wakeup(waiter)
+	local co = self.hb_co
+	if co ~= nil then
+		self.hb_co = nil
+		bcn.wakeup(co)
 	end
 end
 
@@ -329,21 +321,11 @@ function Channel:sleep_cancelable(ms)
 	if ms <= 0 or self.stopping then
 		return
 	end
-	local waiter = {}
-	self.sleep_waiter = waiter
-	local timer = bcn.timeout(ms, function()
-		if self.sleep_waiter == waiter then
-			self.sleep_waiter = nil
-			self.sleep_timer = nil
-			bcn.wakeup(waiter)
-		end
-	end)
-	self.sleep_timer = timer
-	bcn.wait(waiter)
-	timer.cancel()
-	if self.sleep_waiter == waiter then
-		self.sleep_waiter = nil
-		self.sleep_timer = nil
+	local co = coroutine.running()
+	self.sleep_co = co
+	bcn.sleep(math.min(math.ceil(ms), bcn.timer_max_delay_ms), co)
+	if self.sleep_co == co then
+		self.sleep_co = nil
 	end
 end
 
@@ -356,11 +338,11 @@ function Channel:start(timeout_s)
 	self.degraded = false
 	self.startup_finished = false
 	self.startup_error = nil
-	self.frames = { head = 1, tail = 0 }
+	self.frames = { head = 1, tail = 0, ws = {}, frame = {} }
 	self.topics:start()
 
-	local waiter = {}
-	self.startup_waiter = waiter
+	local co = coroutine.running()
+	self.startup_co = co
 	bcn.fork(function()
 		local ok, err = pcall(self.process_frames, self)
 		if not ok and not self.stopping then
@@ -379,18 +361,14 @@ function Channel:start(timeout_s)
 	end)
 
 	if not self.startup_finished then
-		local timer = bcn.timeout(timeout_ms, function()
-			if self.startup_waiter == waiter then
-				self.startup_waiter = nil
-				self.startup_error = errors.new("TimeoutError", "WeCom startup timed out")
-				self.startup_finished = true
-				bcn.wakeup(waiter)
-			end
-		end)
-		if self.startup_waiter == waiter then
-			bcn.wait(waiter)
+		local res = bcn.sleep(math.min(timeout_ms, bcn.timer_max_delay_ms), co)
+		if self.startup_co == co then
+			self.startup_co = nil
 		end
-		timer.cancel()
+		if res ~= "BREAK" and not self.startup_finished and not self.stopping then
+			self.startup_error = errors.new("TimeoutError", "WeCom startup timed out")
+			self.startup_finished = true
+		end
 	end
 	if self.startup_error ~= nil then
 		local err = self.startup_error
@@ -425,10 +403,10 @@ function Channel:stop(timeout_s)
 	self.approval_by_request = {}
 
 	self:cancel_sleep()
-	self:cancel_heartbeat()
 	local ws = self.ws
 	self.ws = nil
 	self.ready = false
+	self:cancel_heartbeat()
 	if ws ~= nil then
 		pcall(ws.close, ws)
 	end
@@ -438,10 +416,10 @@ function Channel:stop(timeout_s)
 		self.frame_waiter = nil
 		bcn.wakeup(fw)
 	end
-	if self.startup_waiter ~= nil then
-		local sw = self.startup_waiter
-		self.startup_waiter = nil
-		bcn.wakeup(sw)
+	if self.startup_co ~= nil then
+		local sc = self.startup_co
+		self.startup_co = nil
+		bcn.wakeup(sc)
 	end
 	self.topics:stop(timeout_ms)
 end
@@ -538,6 +516,25 @@ function Channel:authenticate(ws)
 	end
 end
 
+function Channel:serve_ws(ws)
+	self:authenticate(ws)
+	self.network_attempt = 0
+	self.auth_attempt = 0
+	self.heartbeat_ack = ""
+	self.ready = true
+	self:publish("channel.connection.connected", { identity = self:get_identity() })
+	self:signal_startup(nil)
+
+	bcn.fork(function()
+		self:heartbeat(ws)
+	end)
+
+	self:read_frames(ws)
+	if not self.stopping and not self.degraded then
+		errors.raise("ConnectionError", "WeCom WebSocket closed")
+	end
+end
+
 function Channel:connect_once()
 	local ok_ws, ws = pcall(websocket.connect, self.websocket_url, { timeout_ms = CONNECT_TIMEOUT_MS })
 	if not ok_ws then
@@ -545,33 +542,12 @@ function Channel:connect_once()
 		errors.raise(kind, self:describe(ws))
 	end
 	self.ws = ws
-	local alive = true
-	local ran, err = pcall(function()
-		self:authenticate(ws)
-		self.network_attempt = 0
-		self.auth_attempt = 0
-		self.heartbeat_ack = ""
-		self.ready = true
-		self:publish("channel.connection.connected", { identity = self:get_identity() })
-		self:signal_startup(nil)
-
-		bcn.fork(function()
-			self:heartbeat(ws, function()
-				return alive and not self.stopping and self.ws == ws
-			end)
-		end)
-
-		self:read_frames(ws)
-		if not self.stopping and not self.degraded then
-			errors.raise("ConnectionError", "WeCom WebSocket closed")
-		end
-	end)
-	alive = false
-	self:cancel_heartbeat()
+	local ran, err = pcall(self.serve_ws, self, ws)
 	self.ready = false
 	if self.ws == ws then
 		self.ws = nil
 	end
+	self:cancel_heartbeat()
 	pcall(ws.close, ws)
 	self:fail_pending_acks("WeCom connection closed before ack")
 	if not ran then
@@ -579,27 +555,17 @@ function Channel:connect_once()
 	end
 end
 
-function Channel:heartbeat(ws, is_alive)
+function Channel:heartbeat(ws)
 	local missed = 0
 	local last_request = ""
-	while is_alive() do
-		local waiter = {}
-		self.hb_waiter = waiter
-		local timer = bcn.timeout(HEARTBEAT_INTERVAL_MS, function()
-			if self.hb_waiter == waiter then
-				self.hb_waiter = nil
-				self.hb_timer = nil
-				bcn.wakeup(waiter)
-			end
-		end)
-		self.hb_timer = timer
-		bcn.wait(waiter)
-		timer.cancel()
-		if self.hb_waiter == waiter then
-			self.hb_waiter = nil
-			self.hb_timer = nil
+	local co = coroutine.running()
+	while not self.stopping and self.ws == ws do
+		self.hb_co = co
+		bcn.sleep(HEARTBEAT_INTERVAL_MS, co)
+		if self.hb_co == co then
+			self.hb_co = nil
 		end
-		if not is_alive() then
+		if self.stopping or self.ws ~= ws then
 			return
 		end
 		if last_request ~= "" and self.heartbeat_ack ~= last_request then
@@ -612,10 +578,13 @@ function Channel:heartbeat(ws, is_alive)
 			return
 		end
 		last_request = "ping-" .. bcn.uuid.v7()
-		local sent = pcall(ws.send, ws, bcn.json.encode({
-			cmd = "ping",
-			headers = { req_id = last_request },
-		}), false)
+		PING_HEADERS.req_id = last_request
+		local enc_ok, ping_raw = pcall(bcn.json.encode, PING_FRAME)
+		PING_HEADERS.req_id = ""
+		if not enc_ok then
+			return
+		end
+		local sent = pcall(ws.send, ws, ping_raw, false)
 		if not sent then
 			return
 		end
@@ -661,7 +630,8 @@ function Channel:read_frames(ws)
 				local q = self.frames
 				local tail = q.tail + 1
 				q.tail = tail
-				q[tail] = { ws = ws, frame = frame }
+				q.ws[tail] = ws
+				q.frame[tail] = frame
 				if self.frame_waiter ~= nil then
 					local fw = self.frame_waiter
 					self.frame_waiter = nil
@@ -673,19 +643,28 @@ function Channel:read_frames(ws)
 end
 
 function Channel:process_frames()
+	local co = coroutine.running()
 	while not self.stopping do
 		local q = self.frames
 		if q.head > q.tail then
 			q.head, q.tail = 1, 0
-			local waiter = {}
-			self.frame_waiter = waiter
-			bcn.wait(waiter)
+			self.frame_waiter = co
+			bcn.wait(co)
+			if self.frame_waiter == co then
+				self.frame_waiter = nil
+			end
 		else
 			local head = q.head
-			local entry = q[head]
-			q[head] = nil
-			q.head = head + 1
-			local ok, err = pcall(self.receive_message, self, entry.ws, entry.frame)
+			local ws = q.ws[head]
+			local frame = q.frame[head]
+			q.ws[head] = nil
+			q.frame[head] = nil
+			if head == q.tail then
+				q.head, q.tail = 1, 0
+			else
+				q.head = head + 1
+			end
+			local ok, err = pcall(self.receive_message, self, ws, frame)
 			if not ok and not self.stopping then
 				local cls = errors.class(err)
 				self:publish("channel.message.filtered", { reason = "processing_failed" },
@@ -696,37 +675,40 @@ function Channel:process_frames()
 end
 
 function Channel:request_ws(ws, command, body, timeout_ms, phase)
-	local request_id = command .. "-" .. bcn.uuid.v7()
 	if timeout_ms <= 0 then
 		errors.raise_channel("ChannelTimeoutError", "WeCom " .. command .. " acknowledgement timed out",
 			{ phase = phase, delivery = "not_sent" })
 	end
-	local waiter = {}
-	local entry = { done = false, waiter = waiter }
+	local deadline = bcn.monotonic_ms() + math.ceil(timeout_ms)
+	local request_id = command .. "-" .. bcn.uuid.v7()
+	local entry = { done = false, waiter = nil }
 	self.pending_acks[request_id] = entry
-	local timer = bcn.timeout(math.ceil(timeout_ms), function()
-		if not entry.done then
-			entry.done = true
-			entry.timed_out = true
-			if entry.waiter ~= nil then
-				local w = entry.waiter
-				entry.waiter = nil
-				bcn.wakeup(w)
-			end
-		end
-	end)
 	local send_ok, send_err = pcall(ws.send, ws, outbound.encode_request(command, request_id, body), false)
 	if not send_ok then
-		timer.cancel()
 		self.pending_acks[request_id] = nil
+		entry.done = true
 		errors.raise_channel("ChannelConnectionError",
 			"WeCom " .. command .. " transport failed: " .. self:describe(send_err),
 			{ phase = phase })
 	end
 	if not entry.done then
-		bcn.wait(waiter)
+		local remaining = deadline - bcn.monotonic_ms()
+		if remaining <= 0 then
+			entry.done = true
+			entry.timed_out = true
+		else
+			local co = coroutine.running()
+			entry.waiter = co
+			bcn.sleep(math.min(remaining, bcn.timer_max_delay_ms), co)
+			if entry.waiter == co then
+				entry.waiter = nil
+			end
+			if not entry.done then
+				entry.done = true
+				entry.timed_out = true
+			end
+		end
 	end
-	timer.cancel()
 	self.pending_acks[request_id] = nil
 	if entry.timed_out then
 		errors.raise_channel("ChannelTimeoutError", "WeCom " .. command .. " acknowledgement timed out",
@@ -797,47 +779,68 @@ function Channel:prepare_send(request)
 	end
 
 	local target_kind = request.target.kind
-	local operations = {}
-	for _, batch in ipairs(batches) do
+	local batch_n = #batches
+	local prep_n = #prepared
+	local total_ops = batch_n + prep_n * 2
+	local media_ids = prep_n > 0 and table.create(prep_n, 0) or nil
+	local ops = table.create(total_ops, 0)
+	local descriptors = table.create(total_ops, 0)
+	local pos = 0
+	for i = 1, batch_n do
+		local batch = batches[i]
 		local msg = copy(request)
 		msg.body = batch
-		msg.attachments = {}
-		operations[#operations + 1] = {
-			send = function(attempt)
-				return self:send_markdown(target_id, target_kind, batch, attempt)
-			end,
-			message = msg,
-		}
+		msg.attachments = values.EMPTY
+		pos = pos + 1
+		ops[pos] = { kind = "markdown", content = batch }
+		descriptors[pos] = { kind = "message", message = msg, idempotent = false }
 	end
-	local media_ids = {}
-	for index, att in ipairs(prepared) do
-		operations[#operations + 1] = {
-			send = function(attempt)
-				return self:upload_ws_attachment(media_ids, index, att, attempt)
-			end,
-			message = nil,
-		}
+	for index = 1, prep_n do
+		local att = prepared[index]
+		pos = pos + 1
+		ops[pos] = { kind = "upload", index = index, att = att }
+		descriptors[pos] = { kind = "upload", message = nil, idempotent = false }
 		local msg = copy(request)
 		msg.body = ""
 		msg.attachments = { request.attachments[index] }
-		operations[#operations + 1] = {
-			send = function(attempt)
-				return self:send_media(media_ids, index, att, target_id, target_kind, attempt)
-			end,
-			message = msg,
-		}
+		pos = pos + 1
+		ops[pos] = { kind = "media", index = index, att = att }
+		descriptors[pos] = { kind = "message", message = msg, idempotent = false }
 	end
-	return operations, prepared
+	return descriptors, {
+		channel = "chat",
+		target_id = target_id,
+		target_kind = target_kind,
+		media_ids = media_ids,
+		ops = ops,
+		prepared = prepared,
+	}
+end
+
+function Channel:send_prepared_part(entry, index, attempt)
+	if entry.channel == "topic" then
+		return self.topics:send_prepared_part(entry, index, attempt)
+	end
+	local op = entry.ops[index]
+	if op.kind == "markdown" then
+		return self:send_markdown(entry.target_id, entry.target_kind, op.content, attempt)
+	end
+	if op.kind == "upload" then
+		return self:upload_ws_attachment(entry.media_ids, op.index, op.att, attempt)
+	end
+	return self:send_media(entry.media_ids, op.index, op.att, entry.target_id, entry.target_kind, attempt)
+end
+
+local function send_markdown_ws(self, ws, target_id, target_kind, content, deadline)
+	local id = self:request_ws(ws, "aibot_send_msg",
+		outbound.visible_message_body(target_id, target_kind, "markdown", { content = content }),
+		deadline - bcn.monotonic_ms(), "send")
+	return id
 end
 
 function Channel:send_markdown(target_id, target_kind, content, attempt)
 	local deadline = bcn.monotonic_ms() + attempt.timeout_ms
-	local req_id = self:with_sending(attempt.timeout_ms, function(ws)
-		local id = self:request_ws(ws, "aibot_send_msg",
-			outbound.visible_message_body(target_id, target_kind, "markdown", { content = content }),
-			deadline - bcn.monotonic_ms(), "send")
-		return id
-	end)
+	local req_id = self:with_sending(attempt.timeout_ms, send_markdown_ws, target_id, target_kind, content, deadline)
 	return {
 		status = "confirmed",
 		provider_receipt_ref = req_id,
@@ -845,54 +848,63 @@ function Channel:send_markdown(target_id, target_kind, content, attempt)
 	}
 end
 
+local function upload_ws_attachment_ws(self, ws, att, deadline)
+	local _, init = self:request_ws(ws, "aibot_upload_media_init", {
+		type = att.media_type,
+		filename = att.descriptor.name,
+		total_size = att.size_bytes,
+		total_chunks = att.total_chunks,
+		md5 = att.md5,
+	}, deadline - bcn.monotonic_ms(), "upload")
+	local upload_id = init.upload_id
+	if not non_empty_str(upload_id) then
+		errors.raise_channel("ChannelRejectedError", "WeCom upload initialization omitted upload_id",
+			{ phase = "upload", code = "invalid_upload_ack" })
+	end
+	local chunk_body = {
+		upload_id = upload_id,
+		chunk_index = 0,
+		base64_data = "",
+	}
+	for chunk_index = 0, att.total_chunks - 1 do
+		local ok_chunk, b64 = pcall(outbound.read_chunk_base64, att, chunk_index)
+		if not ok_chunk then
+			errors.raise_channel("ChannelRejectedError", errors.message(b64),
+				{ phase = "upload", code = "attachment_read_failed" })
+		end
+		chunk_body.chunk_index = chunk_index
+		chunk_body.base64_data = b64
+		self:request_ws(ws, "aibot_upload_media_chunk", chunk_body, deadline - bcn.monotonic_ms(), "upload")
+		chunk_body.base64_data = ""
+	end
+	local _, finish = self:request_ws(ws, "aibot_upload_media_finish", {
+		upload_id = upload_id,
+	}, deadline - bcn.monotonic_ms(), "upload")
+	if not non_empty_str(finish.media_id) then
+		errors.raise_channel("ChannelRejectedError", "WeCom upload completion omitted media_id",
+			{ phase = "upload", code = "invalid_upload_ack" })
+	end
+	return finish.media_id
+end
+
 function Channel:upload_ws_attachment(media_ids, index, att, attempt)
 	local deadline = bcn.monotonic_ms() + attempt.timeout_ms
-	local media_id = self:with_sending(attempt.timeout_ms, function(ws)
-		local _, init = self:request_ws(ws, "aibot_upload_media_init", {
-			type = att.media_type,
-			filename = att.descriptor.name,
-			total_size = att.size_bytes,
-			total_chunks = att.total_chunks,
-			md5 = att.md5,
-		}, deadline - bcn.monotonic_ms(), "upload")
-		local upload_id = init.upload_id
-		if not non_empty_str(upload_id) then
-			errors.raise_channel("ChannelRejectedError", "WeCom upload initialization omitted upload_id",
-				{ phase = "upload", code = "invalid_upload_ack" })
-		end
-		for chunk_index = 0, att.total_chunks - 1 do
-			local ok_chunk, b64 = pcall(outbound.read_chunk_base64, att, chunk_index)
-			if not ok_chunk then
-				errors.raise_channel("ChannelRejectedError", errors.message(b64),
-					{ phase = "upload", code = "attachment_read_failed" })
-			end
-			self:request_ws(ws, "aibot_upload_media_chunk", {
-				upload_id = upload_id,
-				chunk_index = chunk_index,
-				base64_data = b64,
-			}, deadline - bcn.monotonic_ms(), "upload")
-		end
-		local _, finish = self:request_ws(ws, "aibot_upload_media_finish", {
-			upload_id = upload_id,
-		}, deadline - bcn.monotonic_ms(), "upload")
-		if not non_empty_str(finish.media_id) then
-			errors.raise_channel("ChannelRejectedError", "WeCom upload completion omitted media_id",
-				{ phase = "upload", code = "invalid_upload_ack" })
-		end
-		return finish.media_id
-	end)
+	local media_id = self:with_sending(attempt.timeout_ms, upload_ws_attachment_ws, att, deadline)
 	media_ids[index] = media_id
 	return nil
 end
 
+local function send_media_ws(self, ws, media_id, media_type, target_id, target_kind, deadline)
+	local id = self:request_ws(ws, "aibot_send_msg",
+		outbound.visible_message_body(target_id, target_kind, media_type, { media_id = media_id }),
+		deadline - bcn.monotonic_ms(), "send")
+	return id
+end
+
 function Channel:send_media(media_ids, index, att, target_id, target_kind, attempt)
 	local deadline = bcn.monotonic_ms() + attempt.timeout_ms
-	local req_id = self:with_sending(attempt.timeout_ms, function(ws)
-		local id = self:request_ws(ws, "aibot_send_msg",
-			outbound.visible_message_body(target_id, target_kind, att.media_type, { media_id = media_ids[index] }),
-			deadline - bcn.monotonic_ms(), "send")
-		return id
-	end)
+	local req_id = self:with_sending(attempt.timeout_ms, send_media_ws, media_ids[index], att.media_type,
+		target_id, target_kind, deadline)
 	return {
 		status = "confirmed",
 		provider_receipt_ref = req_id,
@@ -959,16 +971,12 @@ function Channel:request_approval(request, timeout_ms)
 		if wait_rem <= 0 then
 			return nil
 		end
-		local waiter = {}
-		pending.waiter = waiter
-		local timer = bcn.timeout(wait_rem, function()
-			if pending.waiter == waiter then
-				pending.waiter = nil
-				bcn.wakeup(waiter)
-			end
-		end)
-		bcn.wait(waiter)
-		timer.cancel()
+		local co = coroutine.running()
+		pending.waiter = co
+		bcn.sleep(math.min(wait_rem, bcn.timer_max_delay_ms), co)
+		if pending.waiter == co then
+			pending.waiter = nil
+		end
 		return pending.result
 	end)
 
@@ -1092,17 +1100,10 @@ function Channel:route_message(body)
 	if not non_empty_str(conversation) then
 		return "missing_conversation"
 	end
-	return {
-		provider_message_id = provider_message_id,
-		sender_id = sender_id,
-		message_type = message_type,
-		conversation = conversation,
-		target_kind = target_kind,
-		mentions_agent = mentions_agent,
-	}
+	return nil, provider_message_id, sender_id, message_type, conversation, target_kind, mentions_agent
 end
 
-function Channel:map_media(media, kind)
+function Channel:map_media(media, kind, need_fingerprint)
 	local url = media.url
 	local aeskey = non_empty_str(media.aeskey) and media.aeskey or nil
 	if not non_empty_str(url) then
@@ -1111,10 +1112,14 @@ function Channel:map_media(media, kind)
 			name = kind .. ".bin",
 			kind = kind,
 			error = "missing_media_url",
-		}, { kind = kind, error = "missing_media_url" }
+		}, need_fingerprint and { kind = kind, error = "missing_media_url" } or nil
 	end
-	local ok_u, parsed = pcall(bcn.url.parse, url)
-	local source = ok_u and (parsed.host .. parsed.path) or url
+	local fp
+	if need_fingerprint then
+		local ok_u, parsed = pcall(bcn.url.parse, url)
+		local source = ok_u and (parsed.host .. parsed.path) or url
+		fp = { kind = kind, source = source }
+	end
 	return {
 		name = kind,
 		kind = kind,
@@ -1125,15 +1130,15 @@ function Channel:map_media(media, kind)
 			aeskey = aeskey,
 			media_kind = kind,
 		},
-	}, { kind = kind, source = source }
+	}, fp
 end
 
-function Channel:map_mixed(body, message_type)
+function Channel:map_mixed(body, message_type, need_fingerprint)
 	local mixed = body.mixed
 	local items = values.map(mixed) and values.list(mixed.msg_item) and mixed.msg_item or values.EMPTY
 	local texts = {}
-	local atts = {}
-	local fp_items = bcn.json.array()
+	local atts
+	local fp_items = need_fingerprint and bcn.json.array() or nil
 	local limit = math.min(#items, 20)
 	for i = 1, limit do
 		local item = items[i]
@@ -1142,58 +1147,55 @@ function Channel:map_mixed(body, message_type)
 				local t = item.text
 				if values.map(t) and values.str(t.content) then
 					texts[#texts + 1] = t.content
-					fp_items[#fp_items + 1] = { message_type = "text", body = t.content }
+					if fp_items ~= nil then
+						fp_items[#fp_items + 1] = { message_type = "text", body = t.content }
+					end
 				end
 			elseif item.msgtype == "image" then
 				local img = item.image
 				if values.map(img) then
-					local att, fp = self:map_media(img, "image")
+					local att, fp = self:map_media(img, "image", need_fingerprint)
+					if atts == nil then
+						atts = {}
+					end
 					atts[#atts + 1] = att
-					fp_items[#fp_items + 1] = fp
+					if fp_items ~= nil then
+						fp_items[#fp_items + 1] = fp
+					end
 				end
 			end
 		end
 	end
-	return {
-		body = table.concat(texts, "\n"),
-		attachments = atts,
-		fingerprint = content_fingerprint({ message_type = message_type, items = fp_items }),
-	}
+	local text = #texts == 0 and "" or (#texts == 1 and texts[1] or table.concat(texts, "\n"))
+	local fp = fp_items ~= nil and content_fingerprint({ message_type = message_type, items = fp_items }) or nil
+	return text, atts or values.EMPTY, fp
 end
 
-function Channel:map_content(body, message_type)
+function Channel:map_content(body, message_type, need_fingerprint)
 	if message_type == "text" or message_type == "voice" then
 		local part = body[message_type]
 		local text = (values.map(part) and values.str(part.content)) and part.content or ""
-		return {
-			body = text,
-			attachments = {},
-			fingerprint = content_fingerprint({ message_type = message_type, body = text }),
-		}
+		local fp = need_fingerprint and content_fingerprint({ message_type = message_type, body = text }) or nil
+		return text, values.EMPTY, fp
 	end
 	if message_type == "mixed" then
-		return self:map_mixed(body, message_type)
+		return self:map_mixed(body, message_type, need_fingerprint)
 	end
 	if message_type == "image" or message_type == "file" or message_type == "video" then
 		local media = body[message_type]
 		if values.map(media) then
-			local att, fp = self:map_media(media, message_type)
-			return {
-				body = "",
-				attachments = { att },
-				fingerprint = content_fingerprint({ message_type = message_type, media = fp }),
-			}
+			local att, mfp = self:map_media(media, message_type, need_fingerprint)
+			local fp = need_fingerprint and content_fingerprint({ message_type = message_type, media = mfp }) or nil
+			return "", { att }, fp
 		end
 	end
 	local unsupported = "[unsupported WeCom message type: " .. message_type .. "]"
-	return {
-		body = unsupported,
-		attachments = {},
-		fingerprint = content_fingerprint({ message_type = message_type, body = unsupported }),
-	}
+	local fp = need_fingerprint and content_fingerprint({ message_type = message_type, body = unsupported }) or nil
+	return unsupported, values.EMPTY, fp
 end
 
-function Channel:queue_quoted(quote, provider_message_id, route, session_id, channel_session_id, received_at_ms)
+function Channel:queue_quoted(quote, provider_message_id, conversation, target_kind, provider_thread_id,
+	session_id, channel_session_id, received_at_ms)
 	if not values.map(quote) then
 		return nil
 	end
@@ -1205,29 +1207,28 @@ function Channel:queue_quoted(quote, provider_message_id, route, session_id, cha
 		})
 		return nil
 	end
-	local qcontent = self:map_content(quote, qtype)
-	local conversation = route.conversation
+	local qbody, qatts, qfp = self:map_content(quote, qtype, true)
 	self:deliver({
 		id = bcn.uuid.v5(bcn.uuid.url,
-			"bcn:wecom:" .. self.bot_id .. ":quoted-message:" .. conversation .. ":" .. qcontent.fingerprint),
+			"bcn:wecom:" .. self.bot_id .. ":quoted-message:" .. conversation .. ":" .. qfp),
 		thread_id = session_id,
 		channel_session_id = channel_session_id,
 		target = {
-			kind = route.target_kind,
-			thread_id = identity.conversation_thread_id(self.bot_id, conversation),
+			kind = target_kind,
+			thread_id = provider_thread_id,
 		},
 		provider_chat_id = conversation,
-		provider_message_id = qcontent.fingerprint,
+		provider_message_id = qfp,
 		received_at_ms = received_at_ms,
-		sender = { name = "unknown", kind = "unknown" },
+		sender = UNKNOWN_SENDER,
 		message_type = qtype,
-		body = qcontent.body,
+		body = qbody,
 		mentions_agent = false,
 		notifies_runtime = false,
-		attachments = qcontent.attachments,
-		metadata = { sender_kind = "unknown" },
+		attachments = qatts,
+		metadata = UNKNOWN_METADATA,
 	})
-	return qcontent.fingerprint
+	return qfp
 end
 
 function Channel:receive_message(ws, frame)
@@ -1249,49 +1250,72 @@ function Channel:receive_message(ws, frame)
 		})
 		return
 	end
-	local route = self:route_message(body)
-	if type(route) == "string" then
+	local reject, provider_message_id, sender_id, message_type, conversation, target_kind, mentions_agent =
+		self:route_message(body)
+	if reject ~= nil then
 		self:publish("channel.message.filtered", {
-			reason = route,
+			reason = reject,
 			provider_message_id = values.str(body.msgid) and body.msgid or bcn.json.null,
 		})
 		return
 	end
-	local prefix = route.target_kind == "dm" and "dm" or "group"
-	local ident = "wecom:bot:" .. self.bot_id .. ":" .. prefix .. ":" .. route.conversation
+	local prefix = target_kind == "dm" and "dm" or "group"
+	local ident = "wecom:bot:" .. self.bot_id .. ":" .. prefix .. ":" .. conversation
 	local channel_session_id = bcn.uuid.v5(bcn.uuid.url, ident)
 	local session_id = bcn.uuid.v5(bcn.uuid.url, "bcn:" .. ident)
+	local provider_thread_id = identity.conversation_thread_id(self.bot_id, conversation)
 	local received_at_ms = bcn.now()
-	local mapped = self:map_content(body, route.message_type)
+	local mapped_body, mapped_atts = self:map_content(body, message_type, false)
 	local metadata = { sender_kind = "human" }
 	if values.int(body.create_time) then
 		metadata.provider_create_time = body.create_time
 	end
-	local reference = self:queue_quoted(body.quote, route.provider_message_id, route,
-		session_id, channel_session_id, received_at_ms)
+	local reference = self:queue_quoted(body.quote, provider_message_id, conversation, target_kind,
+		provider_thread_id, session_id, channel_session_id, received_at_ms)
 	if reference ~= nil then
 		metadata.provider_reply_to_message_id = reference
 	end
 	self:deliver({
-		id = bcn.uuid.v5(bcn.uuid.url, "bcn:wecom:" .. self.bot_id .. ":message:" .. route.provider_message_id),
+		id = bcn.uuid.v5(bcn.uuid.url, "bcn:wecom:" .. self.bot_id .. ":message:" .. provider_message_id),
 		thread_id = session_id,
 		channel_session_id = channel_session_id,
 		target = {
-			kind = route.target_kind,
-			thread_id = identity.conversation_thread_id(self.bot_id, route.conversation),
+			kind = target_kind,
+			thread_id = provider_thread_id,
 			reply_to_message_id = reference,
 		},
-		provider_chat_id = route.conversation,
-		provider_message_id = route.provider_message_id,
+		provider_chat_id = conversation,
+		provider_message_id = provider_message_id,
 		received_at_ms = received_at_ms,
-		sender = { id = route.sender_id, kind = "human" },
-		message_type = route.message_type,
-		body = mapped.body,
-		mentions_agent = route.mentions_agent,
+		sender = { id = sender_id, kind = "human" },
+		message_type = message_type,
+		body = mapped_body,
+		mentions_agent = mentions_agent,
 		notifies_runtime = true,
-		attachments = mapped.attachments,
+		attachments = mapped_atts,
 		metadata = metadata,
 	})
+end
+
+local function materialize_chat_inner(ref, opts)
+	local download_opts = {
+		url = ref.url,
+		attachment_id = opts.attachment_id,
+		name = "",
+		kind = ref.media_kind,
+		media_type = opts.media_type,
+		timeout_ms = MEDIA_TIMEOUT_MS,
+	}
+	if non_empty_str(ref.aeskey) then
+		local key = decode_aes_key(ref.aeskey)
+		download_opts.decrypt = {
+			algorithm = "aes-cbc",
+			key = key,
+			iv = key:sub(1, 16),
+			padding_block_size = 32,
+		}
+	end
+	return attachments.download(download_opts)
 end
 
 function Channel:materialize_attachment(ref, opts)
@@ -1302,26 +1326,7 @@ function Channel:materialize_attachment(ref, opts)
 		return self.topics:materialize(ref, opts)
 	end
 	if ref.kind == "chat" then
-		local ok, res = pcall(function()
-			local download_opts = {
-				url = ref.url,
-				attachment_id = opts.attachment_id,
-				name = "",
-				kind = ref.media_kind,
-				media_type = opts.media_type,
-				timeout_ms = MEDIA_TIMEOUT_MS,
-			}
-			if non_empty_str(ref.aeskey) then
-				local key = decode_aes_key(ref.aeskey)
-				download_opts.decrypt = {
-					algorithm = "aes-cbc",
-					key = key,
-					iv = key:sub(1, 16),
-					padding_block_size = 32,
-				}
-			end
-			return attachments.download(download_opts)
-		end)
+		local ok, res = pcall(materialize_chat_inner, ref, opts)
 		if not ok then
 			return nil, "wecom_media_download_failed:" .. self:describe(res)
 		end

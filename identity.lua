@@ -6,7 +6,7 @@ local values = require "values"
 
 local identity = {}
 
-local PROVIDER_PREFIX = "wecom"
+local PROVIDER_PREFIX <const> = "wecom"
 
 function identity.conversation_thread_id(bot_id, conversation)
 	return PROVIDER_PREFIX .. ":" .. bot_id .. ":" .. conversation

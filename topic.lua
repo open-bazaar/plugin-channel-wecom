@@ -10,10 +10,11 @@ local values = require "values"
 
 local topic = {}
 
-local CONTENT_BYTES = 20480
-local SPLIT_BYTES = CONTENT_BYTES - 1024
-local ROOT_MESSAGE_ID = "channel"
+local CONTENT_BYTES <const> = 20480
+local SPLIT_BYTES <const> = CONTENT_BYTES - 1024
+local ROOT_MESSAGE_ID <const> = "channel"
 local RETRY_DELAYS_MS = { 1000, 2000, 4000 }
+local EMPTY_BATCH = { "" }
 
 local function copy(t)
 	local out = {}
@@ -163,80 +164,87 @@ local function by_longer_id(a, b)
 	return a < b
 end
 
+local function replace_mention_segment(body, ids, mentions, placeholders, placeholder_count, seg, seg_start)
+	if not seg:find("@", 1, true) then
+		return seg, placeholder_count
+	end
+	local out = {}
+	local pos = 1
+	local len = #seg
+	local body_len = #body
+	while pos <= len do
+		local at = seg:find("@", pos, true)
+		if not at then
+			out[#out + 1] = seg:sub(pos)
+			break
+		end
+		local prev_byte = at > 1 and seg:byte(at - 1) or (seg_start > 1 and body:byte(seg_start - 1) or nil)
+		local matched_id
+		if not is_mention_prefix_blocked(prev_byte) then
+			for i = 1, #ids do
+				local uid = ids[i]
+				local uend = at + #uid
+				if uend <= len and seg:sub(at + 1, uend) == uid then
+					local next_byte = uend < len and seg:byte(uend + 1)
+						or (seg_start + len - 1 < body_len and body:byte(seg_start + len) or nil)
+					if not is_mention_suffix_blocked(next_byte) then
+						matched_id = uid
+						break
+					end
+				end
+			end
+		end
+		if matched_id ~= nil then
+			if at > pos then
+				out[#out + 1] = seg:sub(pos, at - 1)
+			end
+			local ph = placeholders[matched_id]
+			if ph == nil then
+				if placeholder_count == 8 then
+					errors.raise("ValueError", "WeCom supports at most eight distinct mentions per message")
+				end
+				ph = "mention_" .. tostring(placeholder_count)
+				placeholder_count = placeholder_count + 1
+				placeholders[matched_id] = ph
+				mentions[#mentions + 1] = {
+					placeholder = ph,
+					member = { type = 0, userid = matched_id },
+				}
+			end
+			out[#out + 1] = "${inline_mention:" .. ph .. "}"
+			pos = at + #matched_id + 1
+		else
+			out[#out + 1] = seg:sub(pos, at)
+			pos = at + 1
+		end
+	end
+	return table.concat(out), placeholder_count
+end
+
 -- mention_content turns explicit human @userid handles outside Markdown literals into native mentions.
 function topic.mention_content(body, members)
+	if not body:find("@", 1, true) or members == nil or #members == 0 then
+		return body, values.EMPTY
+	end
 	local id_set = {}
 	local ids = {}
-	for _, m in ipairs(members or values.EMPTY) do
+	for i = 1, #members do
+		local m = members[i]
 		if m.type == 0 and values.str(m.id) and m.id ~= "" and not id_set[m.id] then
 			id_set[m.id] = true
 			ids[#ids + 1] = m.id
 		end
 	end
 	if #ids == 0 then
-		return body, {}
+		return body, values.EMPTY
 	end
-	table.sort(ids, by_longer_id)
+	if #ids > 1 then
+		table.sort(ids, by_longer_id)
+	end
 
 	local mentions = {}
 	local placeholders = {}
 	local placeholder_count = 0
-
-	local function replace_segment(seg, seg_start)
-		if not seg:find("@", 1, true) then
-			return seg
-		end
-		local out = {}
-		local pos = 1
-		local len = #seg
-		while pos <= len do
-			local at = seg:find("@", pos, true)
-			if not at then
-				out[#out + 1] = seg:sub(pos)
-				break
-			end
-			local prev_byte = at > 1 and seg:byte(at - 1) or (seg_start > 1 and body:byte(seg_start - 1) or nil)
-			local matched_id
-			if not is_mention_prefix_blocked(prev_byte) then
-				for _, uid in ipairs(ids) do
-					local uend = at + #uid
-					if uend <= len and seg:sub(at + 1, uend) == uid then
-						local next_byte = uend < len and seg:byte(uend + 1)
-							or (seg_start + len - 1 < #body and body:byte(seg_start + len) or nil)
-						if not is_mention_suffix_blocked(next_byte) then
-							matched_id = uid
-							break
-						end
-					end
-				end
-			end
-			if matched_id ~= nil then
-				if at > pos then
-					out[#out + 1] = seg:sub(pos, at - 1)
-				end
-				local ph = placeholders[matched_id]
-				if ph == nil then
-					if placeholder_count == 8 then
-						errors.raise("ValueError", "WeCom supports at most eight distinct mentions per message")
-					end
-					ph = "mention_" .. tostring(placeholder_count)
-					placeholder_count = placeholder_count + 1
-					placeholders[matched_id] = ph
-					mentions[#mentions + 1] = {
-						placeholder = ph,
-						member = { type = 0, userid = matched_id },
-					}
-				end
-				out[#out + 1] = "${inline_mention:" .. ph .. "}"
-				pos = at + #matched_id + 1
-			else
-				out[#out + 1] = seg:sub(pos, at)
-				pos = at + 1
-			end
-		end
-		return table.concat(out)
-	end
-
 	local out = {}
 	local n = #body
 	local seg_start = 1
@@ -245,7 +253,10 @@ function topic.mention_content(body, members)
 		local lit_end = match_literal_at(body, pos)
 		if lit_end ~= nil then
 			if pos > seg_start then
-				out[#out + 1] = replace_segment(body:sub(seg_start, pos - 1), seg_start)
+				local rep
+				rep, placeholder_count = replace_mention_segment(body, ids, mentions, placeholders, placeholder_count,
+					body:sub(seg_start, pos - 1), seg_start)
+				out[#out + 1] = rep
 			end
 			out[#out + 1] = body:sub(pos, lit_end)
 			pos = lit_end + 1
@@ -255,9 +266,12 @@ function topic.mention_content(body, members)
 		end
 	end
 	if seg_start <= n then
-		out[#out + 1] = replace_segment(body:sub(seg_start), seg_start)
+		local rep
+		rep, placeholder_count = replace_mention_segment(body, ids, mentions, placeholders, placeholder_count,
+			body:sub(seg_start), seg_start)
+		out[#out + 1] = rep
 	end
-	return table.concat(out), mentions
+	return #out == 1 and out[1] or table.concat(out), #mentions > 0 and mentions or values.EMPTY
 end
 
 function topic.topic_message(address, opts)
@@ -290,7 +304,7 @@ function topic.topic_message(address, opts)
 		edit_version = opts.edit_version,
 		occurred_at_ms = opts.occurred_at_s * 1000,
 		received_at_ms = bcn.now(),
-		attachments = opts.attachments or {},
+		attachments = opts.attachments or values.EMPTY,
 		mentions_agent = opts.mentions_agent == true,
 		notifies_runtime = opts.notifies_runtime ~= false,
 		metadata = metadata,
@@ -419,17 +433,10 @@ function TopicConversations:stop(timeout_ms)
 		bcn.wakeup(waiter)
 	end
 	if self.in_flight > 0 and timeout_ms > 0 then
-		local dw = {}
-		self.drain_waiter = dw
-		local timer = bcn.timeout(timeout_ms, function()
-			if self.drain_waiter == dw then
-				self.drain_waiter = nil
-				bcn.wakeup(dw)
-			end
-		end)
-		bcn.wait(dw)
-		timer.cancel()
-		if self.drain_waiter == dw then
+		local co = coroutine.running()
+		self.drain_waiter = co
+		bcn.sleep(math.min(math.ceil(timeout_ms), bcn.timer_max_delay_ms), co)
+		if self.drain_waiter == co then
 			self.drain_waiter = nil
 		end
 	end
@@ -476,30 +483,36 @@ function TopicConversations:receive(body)
 end
 
 function TopicConversations:run_worker()
+	local co = coroutine.running()
 	while not self.stopping do
 		local q = self.events
 		if q.head > q.tail then
 			q.head, q.tail = 1, 0
-			local waiter = {}
-			self.event_waiter = waiter
-			bcn.wait(waiter)
+			self.event_waiter = co
+			bcn.wait(co)
+			if self.event_waiter == co then
+				self.event_waiter = nil
+			end
 		else
 			local head = q.head
 			local ev = q[head]
 			q[head] = nil
-			q.head = head + 1
-			local ok, err = pcall(function()
-				for attempt = 1, #RETRY_DELAYS_MS + 1 do
-					local ran, rerr = pcall(self.handle_event, self, ev)
-					if ran then
-						return
-					end
-					if not errors.is(rerr, "TopicApiError") or not rerr.transient or attempt > #RETRY_DELAYS_MS or self.stopping then
-						error(rerr, 0)
-					end
-					bcn.sleep(RETRY_DELAYS_MS[attempt])
+			if head == q.tail then
+				q.head, q.tail = 1, 0
+			else
+				q.head = head + 1
+			end
+			local ok, err
+			for attempt = 1, #RETRY_DELAYS_MS + 1 do
+				ok, err = pcall(self.handle_event, self, ev)
+				if ok then
+					break
 				end
-			end)
+				if not errors.is(err, "TopicApiError") or not err.transient or attempt > #RETRY_DELAYS_MS or self.stopping then
+					break
+				end
+				bcn.sleep(RETRY_DELAYS_MS[attempt])
+			end
 			if not ok and not self.stopping then
 				if errors.is(err, "TopicApiError") then
 					self.publish("channel.topic.event_failed", { msgid = ev.msgid },
@@ -662,8 +675,11 @@ function TopicConversations:emit_content(address, item, provider_id, ev, opts)
 			mention = true
 		end
 	end
-	local atts = {}
-	for _, f in ipairs(item.inline_file_list) do
+	local n_files = #item.inline_file_list
+	local n_images = #item.image_list
+	local atts = (n_files > 0 or n_images > 0) and table.create(n_files + n_images, 0) or values.EMPTY
+	for i = 1, n_files do
+		local f = item.inline_file_list[i]
 		body = values.replace(body, "${inline_file:" .. f.placeholder .. "}", "[File: " .. f.file_name .. "]")
 		atts[#atts + 1] = {
 			name = f.file_name,
@@ -677,7 +693,8 @@ function TopicConversations:emit_content(address, item, provider_id, ev, opts)
 			},
 		}
 	end
-	for idx, img in ipairs(item.image_list) do
+	for idx = 1, n_images do
+		local img = item.image_list[idx]
 		local base = "image-" .. tostring(idx)
 		atts[#atts + 1] = {
 			name = base,
@@ -732,25 +749,21 @@ function TopicConversations:acquire_send_lock(deadline)
 		self.send_locked = true
 		return true
 	end
-	local waiter = { granted = false, cancelled = false }
+	local co = coroutine.running()
+	local waiter = { co = co, granted = false, cancelled = false }
 	self.send_waiters[#self.send_waiters + 1] = waiter
-	local timer
 	if deadline ~= nil then
 		local remaining = deadline - bcn.monotonic_ms()
 		if remaining <= 0 then
 			waiter.cancelled = true
 			return false
 		end
-		timer = bcn.timeout(math.ceil(remaining), function()
-			if not waiter.granted and not waiter.cancelled then
-				waiter.cancelled = true
-				bcn.wakeup(waiter)
-			end
-		end)
-	end
-	bcn.wait(waiter)
-	if timer ~= nil then
-		timer.cancel()
+		bcn.sleep(math.min(math.ceil(remaining), bcn.timer_max_delay_ms), co)
+		if not waiter.granted then
+			waiter.cancelled = true
+		end
+	else
+		bcn.wait(co)
 	end
 	return waiter.granted
 end
@@ -760,14 +773,14 @@ function TopicConversations:release_send_lock()
 		local next_w = table.remove(self.send_waiters, 1)
 		if not next_w.cancelled then
 			next_w.granted = true
-			bcn.wakeup(next_w)
+			bcn.wakeup(next_w.co)
 			return
 		end
 	end
 	self.send_locked = false
 end
 
-function TopicConversations:with_sending(deadline, phase, fn)
+function TopicConversations:with_sending(deadline, phase, fn, ...)
 	if self.stopping then
 		errors.raise_channel("ChannelConnectionError", "WeCom channel is stopping",
 			{ phase = "connect", delivery = "not_sent" })
@@ -782,7 +795,7 @@ function TopicConversations:with_sending(deadline, phase, fn)
 			{ phase = "connect", delivery = "not_sent" })
 	end
 	self.in_flight = self.in_flight + 1
-	local ok, res = pcall(fn)
+	local ok, res = pcall(fn, self, ...)
 	self.in_flight = self.in_flight - 1
 	if self.in_flight == 0 and self.drain_waiter ~= nil then
 		local dw = self.drain_waiter
@@ -826,7 +839,7 @@ function TopicConversations:prepare(request, address)
 
 	local body_text = values.str(request.body) and request.body or ""
 	local has_body = not values.is_blank(body_text)
-	local batches = { "" }
+	local batches = EMPTY_BATCH
 	if has_body then
 		local ok_md, split = pcall(markdown.split, body_text, SPLIT_BYTES)
 		if not ok_md then
@@ -847,8 +860,8 @@ function TopicConversations:prepare(request, address)
 	end
 
 	local image_count, file_count = 0, 0
-	for _, item in ipairs(prepared) do
-		if item.media_type == "image" then
+	for i = 1, #prepared do
+		if prepared[i].media_type == "image" then
 			image_count = image_count + 1
 		else
 			file_count = file_count + 1
@@ -874,52 +887,68 @@ function TopicConversations:prepare(request, address)
 		files = {},
 		images = {},
 	}
-	local operations = {}
-	for index = 1, #prepared do
-		operations[#operations + 1] = {
-			send = function(attempt)
-				return self:upload_part(state, index, attempt)
-			end,
-			message = nil,
-		}
+	local prep_n = #prepared
+	local batch_n = #batches
+	local total_ops = prep_n + batch_n
+	local ops = table.create(total_ops, 0)
+	local descriptors = table.create(total_ops, 0)
+	local pos = 0
+	for index = 1, prep_n do
+		pos = pos + 1
+		ops[pos] = { kind = "upload", index = index }
+		descriptors[pos] = { kind = "upload", message = nil, idempotent = false }
 	end
-	for index, batch in ipairs(batches) do
-		local is_last = (index == #batches)
+	for index = 1, batch_n do
+		local batch = batches[index]
+		local is_last = (index == batch_n)
 		local msg = copy(request)
 		msg.body = batch
-		msg.attachments = is_last and (request.attachments or {}) or {}
-		operations[#operations + 1] = {
-			send = function(attempt)
-				return self:send_part(request, state, batch, is_last, attempt)
-			end,
-			message = msg,
+		msg.attachments = is_last and (request.attachments or values.EMPTY) or values.EMPTY
+		pos = pos + 1
+		ops[pos] = { kind = "message", batch = batch, is_last = is_last }
+		descriptors[pos] = { kind = "message", message = msg, idempotent = false }
+	end
+	return descriptors, {
+		channel = "topic",
+		request = request,
+		state = state,
+		ops = ops,
+		prepared = prepared,
+	}
+end
+
+function TopicConversations:send_prepared_part(entry, index, attempt)
+	local op = entry.ops[index]
+	if op.kind == "upload" then
+		return self:upload_part(entry.state, op.index, attempt)
+	end
+	return self:send_part(entry.request, entry.state, op.batch, op.is_last, attempt)
+end
+
+local function upload_part_locked(self, state, index, deadline)
+	local att = state.attachments[index]
+	local ok, media_id = pcall(self.upload_media, self, att, deadline)
+	if not ok then
+		if errors.is(media_id, "TopicApiError") then
+			error(topic_api.channel_error(media_id, "upload"), 0)
+		end
+		errors.raise_channel("ChannelRejectedError", errors.message(media_id),
+			{ phase = "upload", code = "invalid_attachment" })
+	end
+	if att.media_type == "image" then
+		state.images[#state.images + 1] = { media_id = media_id }
+	else
+		state.files[#state.files + 1] = {
+			placeholder = "file_" .. tostring(index - 1),
+			media_id = media_id,
 		}
 	end
-	return operations, prepared
+	return nil
 end
 
 function TopicConversations:upload_part(state, index, attempt)
 	local deadline = attempt_deadline(attempt)
-	return self:with_sending(deadline, "upload", function()
-		local att = state.attachments[index]
-		local ok, media_id = pcall(self.upload_media, self, att, deadline)
-		if not ok then
-			if errors.is(media_id, "TopicApiError") then
-				error(topic_api.channel_error(media_id, "upload"), 0)
-			end
-			errors.raise_channel("ChannelRejectedError", errors.message(media_id),
-				{ phase = "upload", code = "invalid_attachment" })
-		end
-		if att.media_type == "image" then
-			state.images[#state.images + 1] = { media_id = media_id }
-		else
-			state.files[#state.files + 1] = {
-				placeholder = "file_" .. tostring(index - 1),
-				media_id = media_id,
-			}
-		end
-		return nil
-	end)
+	return self:with_sending(deadline, "upload", upload_part_locked, state, index, deadline)
 end
 
 function TopicConversations:upload_media(att, deadline)
@@ -934,13 +963,17 @@ function TopicConversations:upload_media(att, deadline)
 	if not non_empty_str(init.upload_id) then
 		error(topic_api.error("upload_media_init", "invalid_response"), 0)
 	end
+	local chunk_body = {
+		upload_id = init.upload_id,
+		chunk_index = 0,
+		base64_data = "",
+	}
 	for chunk_index = 0, att.total_chunks - 1 do
 		local b64 = outbound.read_chunk_base64(att, chunk_index)
-		self.client:call("upload_media_chunk", {
-			upload_id = init.upload_id,
-			chunk_index = chunk_index,
-			base64_data = b64,
-		}, deadline)
+		chunk_body.chunk_index = chunk_index
+		chunk_body.base64_data = b64
+		self.client:call("upload_media_chunk", chunk_body, deadline)
+		chunk_body.base64_data = ""
 	end
 	local finished = self.client:call("upload_media_finish", { upload_id = init.upload_id }, deadline)
 	if not non_empty_str(finished.media_id) then
@@ -949,92 +982,97 @@ function TopicConversations:upload_media(att, deadline)
 	return finished.media_id
 end
 
+local function dispatch_topic_send(self, request, state, batch, is_last, deadline)
+	if state.members == nil then
+		if values.str(request.body) and request.body:find("@", 1, true) then
+			state.members = self.client:members(state.address.topic_id, deadline)
+		else
+			state.members = values.EMPTY
+		end
+	end
+	local body, mentions = topic.mention_content(batch, state.members)
+	if #body > CONTENT_BYTES then
+		errors.raise("ValueError", "WeCom expanded Markdown exceeds 20480 bytes")
+	end
+	local payload = {
+		topic_id = state.address.topic_id,
+		content = body,
+	}
+	if #mentions > 0 then
+		payload.inline_mention_list = mentions
+	end
+	if is_last then
+		if #state.files > 0 then
+			payload.inline_file_list = state.files
+		end
+		if #state.images > 0 then
+			payload.image_list = state.images
+		end
+	end
+	local provider_id
+	local should_expose = false
+	if state.address.post_id == nil then
+		local res = self.client:call("topic/send_post", payload, deadline)
+		if not non_empty_str(res.post_id) then
+			error(topic_api.error("topic/send_post", "invalid_response"), 0)
+		end
+		state.address = identity.topic(state.address.bot_id, state.address.topic_id, res.post_id)
+		provider_id = identity.post_message_id(res.post_id)
+		should_expose = true
+	else
+		payload.post_id = state.address.post_id
+		if state.parent_reply_id ~= nil then
+			payload.parent_reply_id = state.parent_reply_id
+		end
+		local res = self.client:call("topic/send_reply", payload, deadline)
+		if not non_empty_str(res.reply_id) then
+			error(topic_api.error("topic/send_reply", "invalid_response"), 0)
+		end
+		provider_id = identity.reply_message_id(state.address.post_id, res.reply_id)
+	end
+	return {
+		status = "confirmed",
+		provider_message_id = provider_id,
+		provider_thread_id = state.address:provider_thread_id(),
+	}, should_expose
+end
+
+local function send_part_locked(self, request, state, batch, is_last, deadline)
+	if is_last then
+		for i = 1, #state.files do
+			batch = batch .. "\n${inline_file:" .. state.files[i].placeholder .. "}"
+		end
+	end
+	if values.is_blank(batch) and is_last and #state.images > 0 then
+		local names = {}
+		for i = 1, #state.attachments do
+			local att = state.attachments[i]
+			if att.media_type == "image" then
+				names[#names + 1] = att.descriptor.name
+			end
+		end
+		batch = table.concat(names, "\n")
+	end
+	local ok, receipt, should_expose = pcall(dispatch_topic_send, self, request, state, batch, is_last, deadline)
+	if not ok then
+		if errors.is(receipt, "TopicApiError") then
+			error(topic_api.channel_error(receipt, "send"), 0)
+		end
+		errors.raise_channel("ChannelRejectedError", errors.message(receipt),
+			{ phase = "send", code = "invalid_message" })
+	end
+	if should_expose then
+		local exp_ok, exp_err = pcall(self.expose_post, self, state, receipt.provider_message_id, batch, is_last)
+		if not exp_ok then
+			bcn.log.warning("WeCom topic local post exposure failed: %s", errors.message(exp_err))
+		end
+	end
+	return receipt
+end
+
 function TopicConversations:send_part(request, state, batch, is_last, attempt)
 	local deadline = attempt_deadline(attempt)
-	return self:with_sending(deadline, "send", function()
-		if is_last then
-			for _, item in ipairs(state.files) do
-				batch = batch .. "\n${inline_file:" .. item.placeholder .. "}"
-			end
-		end
-		if values.is_blank(batch) and is_last and #state.images > 0 then
-			local names = {}
-			for _, att in ipairs(state.attachments) do
-				if att.media_type == "image" then
-					names[#names + 1] = att.descriptor.name
-				end
-			end
-			batch = table.concat(names, "\n")
-		end
-		local should_expose = false
-		local ok, receipt = pcall(function()
-			if state.members == nil then
-				if values.str(request.body) and request.body:find("@", 1, true) then
-					state.members = self.client:members(state.address.topic_id, deadline)
-				else
-					state.members = {}
-				end
-			end
-			local body, mentions = topic.mention_content(batch, state.members)
-			if #body > CONTENT_BYTES then
-				errors.raise("ValueError", "WeCom expanded Markdown exceeds 20480 bytes")
-			end
-			local payload = {
-				topic_id = state.address.topic_id,
-				content = body,
-			}
-			if #mentions > 0 then
-				payload.inline_mention_list = mentions
-			end
-			if is_last then
-				if #state.files > 0 then
-					payload.inline_file_list = state.files
-				end
-				if #state.images > 0 then
-					payload.image_list = state.images
-				end
-			end
-			local provider_id
-			if state.address.post_id == nil then
-				local res = self.client:call("topic/send_post", payload, deadline)
-				if not non_empty_str(res.post_id) then
-					error(topic_api.error("topic/send_post", "invalid_response"), 0)
-				end
-				state.address = identity.topic(state.address.bot_id, state.address.topic_id, res.post_id)
-				provider_id = identity.post_message_id(res.post_id)
-				should_expose = true
-			else
-				payload.post_id = state.address.post_id
-				if state.parent_reply_id ~= nil then
-					payload.parent_reply_id = state.parent_reply_id
-				end
-				local res = self.client:call("topic/send_reply", payload, deadline)
-				if not non_empty_str(res.reply_id) then
-					error(topic_api.error("topic/send_reply", "invalid_response"), 0)
-				end
-				provider_id = identity.reply_message_id(state.address.post_id, res.reply_id)
-			end
-			return {
-				status = "confirmed",
-				provider_message_id = provider_id,
-				provider_thread_id = state.address:provider_thread_id(),
-			}
-		end)
-		if not ok then
-			if errors.is(receipt, "TopicApiError") then
-				error(topic_api.channel_error(receipt, "send"), 0)
-			end
-			errors.raise_channel("ChannelRejectedError", errors.message(receipt),
-				{ phase = "send", code = "invalid_message" })
-		end
-		if should_expose then
-			local exp_ok, exp_err = pcall(self.expose_post, self, state, receipt.provider_message_id, batch, is_last)
-			if not exp_ok then
-				bcn.log.warning("WeCom topic local post exposure failed: %s", errors.message(exp_err))
-			end
-		end
-		return receipt
-	end)
+	return self:with_sending(deadline, "send", send_part_locked, request, state, batch, is_last, deadline)
 end
 
 function TopicConversations:expose_post(state, provider_id, batch, is_last)

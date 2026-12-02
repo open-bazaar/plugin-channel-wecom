@@ -5,7 +5,7 @@ local errors = require "errors"
 local outbound = require "outbound"
 local values = require "values"
 
-local DEFAULT_WEBSOCKET_URL = "wss://openws.work.weixin.qq.com"
+local DEFAULT_WEBSOCKET_URL <const> = "wss://openws.work.weixin.qq.com"
 
 local instance
 -- send_id -> { parts = ..., prepared = ... }
@@ -89,32 +89,29 @@ bcn.start {
 		return current():backfill_provider_thread_id(provider_thread_id)
 	end),
 	prepare_send = function(request)
-		local ok, parts, prepared = pcall(prepare_send_call, request)
+		local ok, descriptors, state = pcall(prepare_send_call, request)
 		if not ok then
-			return nil, errors.detail(parts, "prepare", "not_sent")
+			return nil, errors.detail(descriptors, "prepare", "not_sent")
 		end
 		local send_id = bcn.uuid.v7()
-		sends[send_id] = { parts = parts, prepared = prepared }
-		local out = {}
-		for i, part in ipairs(parts) do
-			out[i] = {
-				kind = part.message ~= nil and "message" or "upload",
-				message = part.message,
-				idempotent = false,
-			}
-		end
-		return send_id, out
+		sends[send_id] = state
+		return send_id, descriptors
 	end,
 	send_part = function(send_id, index, attempt)
 		local entry = sends[send_id]
-		local part = entry and entry.parts[index]
-		if part == nil then
+		local op = entry and entry.ops[index]
+		if op == nil then
 			return nil, errors.channel("ChannelError", "WeCom send part is not prepared",
 				{ phase = "send", delivery = "not_sent" }).detail
 		end
-		local ok, receipt = pcall(part.send, attempt)
+		local upload = op.kind == "upload"
+		local ch = instance
+		if ch == nil then
+			return nil, errors.channel("ChannelConnectionError", "WeCom connection is unavailable",
+				{ phase = upload and "upload" or "send", delivery = "not_sent" }).detail
+		end
+		local ok, receipt = pcall(ch.send_prepared_part, ch, entry, index, attempt)
 		if not ok then
-			local upload = part.message == nil
 			return nil, errors.detail(receipt, upload and "upload" or "send", upload and "not_sent" or "unknown")
 		end
 		return receipt
