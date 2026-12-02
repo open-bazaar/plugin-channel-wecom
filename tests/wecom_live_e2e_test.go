@@ -259,6 +259,8 @@ func TestLiveWeComE2E(t *testing.T) {
 			if err != nil {
 				return channeltest.Message{}, err
 			}
+			// Topics send receipts contain IDs; the accepted content is in the request.
+			item["content"] = body["content"]
 			return normalize(item, target), nil
 		}
 		d.Messages = func(ctx context.Context, target channeltest.Target) ([]channeltest.Message, error) {
