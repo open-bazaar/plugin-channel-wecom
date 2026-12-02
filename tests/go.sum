@@ -6,3 +6,5 @@ github.com/open-bazaar/test-bazaar-plugin v0.4.5-0.20261201092341-4f3b5bf74dde h
 github.com/open-bazaar/test-bazaar-plugin v0.4.5-0.20261201092341-4f3b5bf74dde/go.mod h1:WuAvXN2pFvVl8xgdC1VmoSxEg9RNbTyPtr8yAEHUOZ0=
 github.com/open-bazaar/test-bazaar-plugin v0.4.5-0.20261202140741-82c78866f882 h1:kjnCp7NbjjYKsRzedxV9JDZVx/ndPXcX/mPGg+sH6b8=
 github.com/open-bazaar/test-bazaar-plugin v0.4.5-0.20261202140741-82c78866f882/go.mod h1:WuAvXN2pFvVl8xgdC1VmoSxEg9RNbTyPtr8yAEHUOZ0=
+github.com/open-bazaar/test-bazaar-plugin v0.4.5-0.20261202141418-67c50897bf4c h1:Kc2UfyFKCcfuSuN7qmvYswkz9HaFJMtq/87G+o24CnA=
+github.com/open-bazaar/test-bazaar-plugin v0.4.5-0.20261202141418-67c50897bf4c/go.mod h1:WuAvXN2pFvVl8xgdC1VmoSxEg9RNbTyPtr8yAEHUOZ0=
