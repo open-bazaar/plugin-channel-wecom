@@ -9,3 +9,7 @@ The live test uses the common `pkg/channeltest` suite from
 `tests/acceptance.json` declares automated scenarios and explains unavailable
 levels; `tests/*_live_e2e_test.go` supplies the real platform driver. A skipped
 scenario is not a passing result. PR and release CI reuse the same live test.
+
+CI runs one Linux offline job and one Linux live job. The API and connection
+scenarios have no plugin-specific native installation or OS integration that
+warrants additional offline OS jobs.

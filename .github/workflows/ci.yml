@@ -16,12 +16,8 @@ permissions:
 
 jobs:
   checks:
-    name: Checks (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-15, windows-2025]
-    runs-on: ${{ matrix.os }}
+    name: Checks
+    runs-on: ubuntu-24.04
     defaults:
       run:
         shell: bash
@@ -48,7 +44,7 @@ jobs:
           ref: ${{ inputs.ref || github.sha }}
 
       - name: Run Shared Channel Acceptance (WeCom)
-        uses: open-bazaar/test-bazaar-plugin/channel@3fbe431f87a1846668568e6fd1730ac0856646ad # shared channel suite
+        uses: open-bazaar/test-bazaar-plugin/channel@v0
         env:
           WECOM_TEST_BOT_ID: ${{ vars.WECOM_TEST_BOT_ID }}
           WECOM_TEST_BOT_SECRET: ${{ secrets.WECOM_TEST_BOT_SECRET }}

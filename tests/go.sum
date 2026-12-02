@@ -12,3 +12,5 @@ github.com/open-bazaar/test-bazaar-plugin v0.4.5-0.20261202142435-c575c8968a80 h
 github.com/open-bazaar/test-bazaar-plugin v0.4.5-0.20261202142435-c575c8968a80/go.mod h1:WuAvXN2pFvVl8xgdC1VmoSxEg9RNbTyPtr8yAEHUOZ0=
 github.com/open-bazaar/test-bazaar-plugin v0.4.5-0.20261202142954-3fbe431f87a1 h1:lH+ZE83VpjxVkTrWYTvtknNtywUywX+y+m8/e1o7wAg=
 github.com/open-bazaar/test-bazaar-plugin v0.4.5-0.20261202142954-3fbe431f87a1/go.mod h1:WuAvXN2pFvVl8xgdC1VmoSxEg9RNbTyPtr8yAEHUOZ0=
+github.com/open-bazaar/test-bazaar-plugin v0.4.5 h1:u3Vgr2ZWJi8QaEtORCTc41NeI1C0fUis6YhXMdQ/M2o=
+github.com/open-bazaar/test-bazaar-plugin v0.4.5/go.mod h1:WuAvXN2pFvVl8xgdC1VmoSxEg9RNbTyPtr8yAEHUOZ0=
