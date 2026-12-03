@@ -59,18 +59,18 @@ bcn.start {
 	connect = guard(function(input, options)
 		options = options or values.EMPTY
 		local bot_id = options.bot_id
-		if not values.str(bot_id) or values.is_blank(bot_id) then
+		if not values.str(bot_id) or bcn.text.is_blank(bot_id) then
 			errors.raise("ValueError", "wecom bot_id is required")
 		end
 		-- secret_env is resolved by the node, which hands the value over as secret
 		local secret = options.secret
-		if not values.str(secret) or values.is_blank(secret) then
+		if not values.str(secret) or bcn.text.is_blank(secret) then
 			errors.raise("ValueError", "wecom credential is missing: configure secret or secret_env")
 		end
 		local ws_url = options.websocket_url
 		if values.null(ws_url) or ws_url == "" then
 			ws_url = DEFAULT_WEBSOCKET_URL
-		elseif not values.str(ws_url) or values.is_blank(ws_url) then
+		elseif not values.str(ws_url) or bcn.text.is_blank(ws_url) then
 			errors.raise("ValueError", "wecom websocket_url must be a non-empty URL")
 		end
 		if instance == nil or not instance.running then

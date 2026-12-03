@@ -86,7 +86,7 @@ local function match_fenced_at(text, pos)
 			sp = sp + 1
 		end
 		local c_start = line_pos + sp
-		if text:sub(c_start, c_start + m_len - 1) == fence then
+		if text:find(fence, c_start, true) == c_start then
 			local k = c_start + m_len
 			while k <= stop and (text:byte(k) == 96 or text:byte(k) == 126) do
 				k = k + 1
@@ -114,7 +114,7 @@ local function match_literal_at(text, pos)
 		if fend ~= nil then
 			return fend
 		end
-		if text:sub(pos, pos + 3) == "    " then
+		if text:find("    ", pos, true) == pos then
 			local nl = text:find("\n", pos + 4, true)
 			return nl or n
 		end
@@ -141,17 +141,25 @@ local function match_literal_at(text, pos)
 	elseif b == 33 and text:byte(pos + 1) == 91 or b == 91 then -- ![...](...) or [...] (...)
 		local open_b = b == 33 and (pos + 1) or pos
 		local close_b = text:find("]", open_b + 1, true)
-		if close_b and not text:sub(open_b + 1, close_b - 1):find("\n", 1, true)
-			and text:byte(close_b + 1) == 40 then
-			local close_p = text:find(")", close_b + 2, true)
-			if close_p and not text:sub(close_b + 2, close_p - 1):find("\n", 1, true) then
-				return close_p
+		if close_b and text:byte(close_b + 1) == 40 then
+			local nl_b = text:find("\n", open_b + 1, true)
+			if not nl_b or nl_b > close_b - 1 then
+				local close_p = text:find(")", close_b + 2, true)
+				if close_p then
+					local nl_p = text:find("\n", close_b + 2, true)
+					if not nl_p or nl_p > close_p - 1 then
+						return close_p
+					end
+				end
 			end
 		end
 	elseif b == 60 then -- <...>
 		local close_a = text:find(">", pos + 1, true)
-		if close_a and close_a > pos + 1 and not text:sub(pos + 1, close_a - 1):find("\n", 1, true) then
-			return close_a
+		if close_a and close_a > pos + 1 then
+			local nl_a = text:find("\n", pos + 1, true)
+			if not nl_a or nl_a > close_a - 1 then
+				return close_a
+			end
 		end
 	end
 	return nil
@@ -184,7 +192,7 @@ local function replace_mention_segment(body, ids, mentions, placeholders, placeh
 			for i = 1, #ids do
 				local uid = ids[i]
 				local uend = at + #uid
-				if uend <= len and seg:sub(at + 1, uend) == uid then
+				if uend <= len and seg:find(uid, at + 1, true) == at + 1 then
 					local next_byte = uend < len and seg:byte(uend + 1)
 						or (seg_start + len - 1 < body_len and body:byte(seg_start + len) or nil)
 					if not is_mention_suffix_blocked(next_byte) then
@@ -390,9 +398,8 @@ end
 local TopicConversations = {}
 TopicConversations.__index = TopicConversations
 
-function topic.new(workspace, agent_id, bot_id, secret, emit, publish)
+function topic.new(agent_id, bot_id, secret, emit, publish)
 	return setmetatable({
-		workspace = workspace,
 		agent_id = agent_id,
 		agent_addr = ".agent." .. bcn.instance.agent,
 		bot_id = bot_id,
@@ -667,10 +674,10 @@ function TopicConversations:emit_content(address, item, provider_id, ev, opts)
 	if not opts.quiet and own then
 		return
 	end
-	local body = values.replace(item.content, "${inline_mention_all}", "@all")
+	local body = bcn.text.replace(item.content, "${inline_mention_all}", "@all")
 	local mention = opts.mention == true
 	for _, m in ipairs(item.inline_mention_list) do
-		body = values.replace(body, "${inline_mention:" .. m.placeholder .. "}", "@" .. m.member.id .. " ")
+		body = bcn.text.replace(body, "${inline_mention:" .. m.placeholder .. "}", "@" .. m.member.id .. " ")
 		if m.member.type == 1 and m.member.id == self.bot_id then
 			mention = true
 		end
@@ -680,7 +687,7 @@ function TopicConversations:emit_content(address, item, provider_id, ev, opts)
 	local atts = (n_files > 0 or n_images > 0) and table.create(n_files + n_images, 0) or values.EMPTY
 	for i = 1, n_files do
 		local f = item.inline_file_list[i]
-		body = values.replace(body, "${inline_file:" .. f.placeholder .. "}", "[File: " .. f.file_name .. "]")
+		body = bcn.text.replace(body, "${inline_file:" .. f.placeholder .. "}", "[File: " .. f.file_name .. "]")
 		atts[#atts + 1] = {
 			name = f.file_name,
 			kind = "file",
@@ -838,7 +845,7 @@ function TopicConversations:prepare(request, address)
 	end
 
 	local body_text = values.str(request.body) and request.body or ""
-	local has_body = not values.is_blank(body_text)
+	local has_body = not bcn.text.is_blank(body_text)
 	local batches = EMPTY_BATCH
 	if has_body then
 		local ok_md, split = pcall(markdown.split, body_text, SPLIT_BYTES)
@@ -1038,12 +1045,15 @@ local function dispatch_topic_send(self, request, state, batch, is_last, deadlin
 end
 
 local function send_part_locked(self, request, state, batch, is_last, deadline)
-	if is_last then
+	if is_last and #state.files > 0 then
+		local parts = table.create(#state.files + 1, 0)
+		parts[1] = batch
 		for i = 1, #state.files do
-			batch = batch .. "\n${inline_file:" .. state.files[i].placeholder .. "}"
+			parts[i + 1] = "\n${inline_file:" .. state.files[i].placeholder .. "}"
 		end
+		batch = table.concat(parts)
 	end
-	if values.is_blank(batch) and is_last and #state.images > 0 then
+	if bcn.text.is_blank(batch) and is_last and #state.images > 0 then
 		local names = {}
 		for i = 1, #state.attachments do
 			local att = state.attachments[i]
@@ -1082,13 +1092,12 @@ function TopicConversations:expose_post(state, provider_id, batch, is_last)
 	end
 	local body = batch
 	for index, att in ipairs(state.attachments) do
-		body = values.replace(body, "${inline_file:file_" .. tostring(index - 1) .. "}",
+		body = bcn.text.replace(body, "${inline_file:file_" .. tostring(index - 1) .. "}",
 			"[File: " .. att.descriptor.name .. "]")
 	end
 	local atts = {}
 	if is_last then
 		for _, att in ipairs(state.attachments) do
-			local rel = outbound.relative_workspace_path(att.descriptor.path, self.workspace)
 			atts[#atts + 1] = {
 				name = att.descriptor.name,
 				kind = att.media_type == "image" and "image" or "file",
@@ -1096,7 +1105,7 @@ function TopicConversations:expose_post(state, provider_id, batch, is_last)
 				media_type = att.descriptor.media_type,
 				ref = {
 					kind = "workspace",
-					relative_path = rel,
+					relative_path = att.relative_path,
 					size_bytes = att.size_bytes,
 					name = att.descriptor.name,
 					media_type = att.descriptor.media_type,

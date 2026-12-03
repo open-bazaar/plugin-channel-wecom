@@ -200,10 +200,10 @@ end
 function Client:describe(err)
 	local msg = errors.message(err)
 	if self.token and self.token ~= "" then
-		msg = values.replace(msg, self.token, "<redacted>")
+		msg = bcn.text.replace(msg, self.token, "<redacted>")
 	end
 	if self.secret and self.secret ~= "" then
-		msg = values.replace(msg, self.secret, "<redacted>")
+		msg = bcn.text.replace(msg, self.secret, "<redacted>")
 	end
 	msg = values.prefix(msg, MAX_ERROR_DETAIL)
 	local cls = errors.class(err)

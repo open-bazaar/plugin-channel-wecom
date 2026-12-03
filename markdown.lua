@@ -5,15 +5,69 @@ local values = require "values"
 
 local markdown = {}
 
-local space_width_at = values.space_width_at
-local space_width_before = values.space_width_before
+-- Exact UTF-8 widths of Python 3 str.isspace() (29 Unicode codepoints) for fence and boundary scans.
+local function space_width_at(s, pos, limit)
+	local b1 = s:byte(pos)
+	if b1 == 32 or (b1 >= 9 and b1 <= 13) or (b1 >= 28 and b1 <= 31) then
+		return 1
+	end
+	if b1 == 0xC2 and pos < limit then
+		local b2 = s:byte(pos + 1)
+		if b2 == 0x85 or b2 == 0xA0 then
+			return 2
+		end
+	elseif pos + 2 <= limit then
+		if b1 == 0xE3 then
+			if s:byte(pos + 1) == 0x80 and s:byte(pos + 2) == 0x80 then
+				return 3
+			end
+		elseif b1 == 0xE2 then
+			local b2 = s:byte(pos + 1)
+			local b3 = s:byte(pos + 2)
+			if b2 == 0x80 and ((b3 >= 0x80 and b3 <= 0x8A) or b3 == 0xA8 or b3 == 0xA9 or b3 == 0xAF) then
+				return 3
+			elseif b2 == 0x81 and b3 == 0x9F then
+				return 3
+			end
+		elseif b1 == 0xE1 then
+			if s:byte(pos + 1) == 0x9A and s:byte(pos + 2) == 0x80 then
+				return 3
+			end
+		end
+	end
+	return 0
+end
+
+local function space_width_before(s, pos, min_pos)
+	local b = s:byte(pos)
+	if b == 32 or (b >= 9 and b <= 13) or (b >= 28 and b <= 31) then
+		return 1
+	end
+	if b >= 0x80 and b <= 0xAF then
+		if pos - 1 >= min_pos and (b == 0x85 or b == 0xA0) and s:byte(pos - 1) == 0xC2 then
+			return 2
+		end
+		if pos - 2 >= min_pos then
+			local b2 = s:byte(pos - 1)
+			local b1 = s:byte(pos - 2)
+			if b1 == 0xE3 and b2 == 0x80 and b == 0x80 then
+				return 3
+			elseif b1 == 0xE2 then
+				if b2 == 0x80 and ((b >= 0x80 and b <= 0x8A) or b == 0xA8 or b == 0xA9 or b == 0xAF) then
+					return 3
+				elseif b2 == 0x81 and b == 0x9F then
+					return 3
+				end
+			elseif b1 == 0xE1 and b2 == 0x9A and b == 0x80 then
+				return 3
+			end
+		end
+	end
+	return 0
+end
 
 local function is_crlf(b)
 	return b == 10 or b == 13
-end
-
-local function is_utf8_cont(b)
-	return b ~= nil and (b & 0xC0) == 0x80
 end
 
 local function line_break_width(text, i, limit)
@@ -117,6 +171,13 @@ local function advance_fence_slice(fence, text, from_byte, to_byte, initial_line
 	return fence
 end
 
+local function closing_suffix_len(last_byte, fence)
+	if fence == nil then
+		return 0
+	end
+	return #fence.marker + ((last_byte ~= nil and is_crlf(last_byte)) and 0 or 1)
+end
+
 local function closing_suffix_for(last_byte, fence)
 	if fence == nil then
 		return ""
@@ -151,19 +212,18 @@ local function preferred_boundary_byte(text, min_byte, end_byte)
 	return nil
 end
 
-local function utf8_floor(text, pos, min_pos)
-	while pos > min_pos and is_utf8_cont(text:byte(pos)) do
-		pos = pos - 1
+local function utf8_floor(text, valid_utf8, pos)
+	if valid_utf8 then
+		return utf8.offset(text, 0, pos)
 	end
 	return pos
 end
 
-local function prev_char(text, pos, min_pos)
-	local p = pos - 1
-	while p > min_pos and is_utf8_cont(text:byte(p)) do
-		p = p - 1
+local function prev_char(text, valid_utf8, pos)
+	if valid_utf8 then
+		return utf8.offset(text, -1, pos)
 	end
-	return p
+	return pos - 1
 end
 
 local function midpoint_byte(text, valid_utf8, cursor, end_byte)
@@ -171,7 +231,7 @@ local function midpoint_byte(text, valid_utf8, cursor, end_byte)
 		local seg_cp = utf8.len(text, cursor, end_byte - 1)
 		return utf8.offset(text, math.max(1, seg_cp // 2) + 1, cursor) or end_byte
 	end
-	return utf8_floor(text, cursor + math.max(1, (end_byte - cursor) // 2), cursor)
+	return cursor + math.max(1, (end_byte - cursor) // 2)
 end
 
 function markdown.split(text, limit)
@@ -197,7 +257,7 @@ function markdown.split(text, limit)
 		end
 		local end_byte = math.min(text_len + 1, cursor + budget)
 		if end_byte <= text_len then
-			end_byte = utf8_floor(text, end_byte, cursor)
+			end_byte = utf8_floor(text, valid_utf8, end_byte)
 		end
 		if end_byte <= cursor then
 			errors.raise("ValueError", "markdown fence overhead exceeds the provider limit")
@@ -206,17 +266,16 @@ function markdown.split(text, limit)
 		local prev_byte = cursor > 1 and text:byte(cursor - 1) or nil
 		local line_start = fence ~= nil or cursor == 1 or is_crlf(prev_byte)
 
-		local next_fence, suffix
+		local next_fence, last_byte
 		while true do
 			local term_byte = end_byte <= text_len and text:byte(end_byte) or nil
 			next_fence = advance_fence_slice(fence, text, cursor, end_byte - 1, line_start,
 				end_byte > text_len or is_crlf(term_byte))
-			local last_byte = end_byte > cursor and text:byte(end_byte - 1) or (prefix_bytes > 0 and prefix:byte(prefix_bytes) or nil)
-			suffix = closing_suffix_for(last_byte, next_fence)
-			if prefix_bytes + (end_byte - cursor) + #suffix <= limit then
+			last_byte = end_byte > cursor and text:byte(end_byte - 1) or (prefix_bytes > 0 and prefix:byte(prefix_bytes) or nil)
+			if prefix_bytes + (end_byte - cursor) + closing_suffix_len(last_byte, next_fence) <= limit then
 				break
 			end
-			end_byte = prev_char(text, end_byte, cursor)
+			end_byte = prev_char(text, valid_utf8, end_byte)
 			if end_byte <= cursor then
 				errors.raise("ValueError", "markdown fence closure exceeds the provider limit")
 			end
@@ -230,15 +289,15 @@ function markdown.split(text, limit)
 				local pref_fence = advance_fence_slice(fence, text, cursor, pref - 1, line_start,
 					pref > text_len or is_crlf(pref_term))
 				local pref_last = text:byte(pref - 1)
-				local pref_suffix = closing_suffix_for(pref_last, pref_fence)
-				if prefix_bytes + (pref - cursor) + #pref_suffix <= limit then
+				if prefix_bytes + (pref - cursor) + closing_suffix_len(pref_last, pref_fence) <= limit then
 					end_byte = pref
 					next_fence = pref_fence
-					suffix = pref_suffix
+					last_byte = pref_last
 				end
 			end
 		end
 
+		local suffix = closing_suffix_for(last_byte, next_fence)
 		if prefix_bytes == 0 and #suffix == 0 and cursor == 1 and end_byte > text_len then
 			chunks[#chunks + 1] = text
 		else

@@ -87,7 +87,7 @@ local function content_fingerprint(v)
 end
 
 local function decode_aes_key(raw)
-	local unpadded = raw:gsub("=+$", "")
+	local unpadded = raw:byte(#raw) == 61 and raw:gsub("=+$", "") or raw
 	local ok, key = pcall(bcn.base64.decode, unpadded, "raw")
 	if not ok or #key ~= 32 then
 		errors.raise("ValueError", "invalid encrypted media")
@@ -128,7 +128,7 @@ local function build_approval_card(pending, decision)
 				or bcn.locale.t("approval.detail." .. key, { Value = raw })
 		end
 	end
-	local description = values.strip(table.concat(lines, "\n"))
+	local description = bcn.text.trim(table.concat(lines, "\n"))
 	if values.length(description) > 4000 then
 		description = values.prefix(description, 3999) .. "…"
 	end
@@ -159,6 +159,7 @@ function channel.new(input, bot_id, secret, websocket_url)
 		startup_error = nil,
 		startup_co = nil,
 		ws = nil,
+		heartbeat_req = "",
 		heartbeat_ack = "",
 		hb_co = nil,
 		sleep_co = nil,
@@ -174,7 +175,6 @@ function channel.new(input, bot_id, secret, websocket_url)
 		topics = nil,
 	}, Channel)
 	self.topics = topic.new(
-		input.workspace,
 		input.agent_id,
 		bot_id,
 		secret,
@@ -199,7 +199,7 @@ end
 function Channel:describe(err)
 	local msg = errors.message(err)
 	if self.secret and self.secret ~= "" then
-		msg = values.replace(msg, self.secret, "<redacted>")
+		msg = bcn.text.replace(msg, self.secret, "<redacted>")
 	end
 	msg = values.prefix(msg, MAX_ERROR_DETAIL)
 	local cls = errors.class(err)
@@ -493,7 +493,7 @@ function Channel:decode_frame(raw)
 end
 
 function Channel:authenticate(ws)
-	local subscribe_id = "aibot_subscribe-" .. bcn.uuid.v7()
+	local subscribe_id = bcn.uuid.v7()
 	ws:send(outbound.encode_request("aibot_subscribe", subscribe_id, {
 		bot_id = self.bot_id,
 		secret = self.secret,
@@ -521,6 +521,7 @@ function Channel:serve_ws(ws)
 	self:authenticate(ws)
 	self.network_attempt = 0
 	self.auth_attempt = 0
+	self.heartbeat_req = ""
 	self.heartbeat_ack = ""
 	self.ready = true
 	self:publish("channel.connection.connected", { identity = self:get_identity() })
@@ -552,6 +553,8 @@ function Channel:connect_once()
 		self.ws = nil
 	end
 	self:cancel_heartbeat()
+	self.heartbeat_req = ""
+	self.heartbeat_ack = ""
 	pcall(ws.close, ws)
 	self:fail_pending_acks("WeCom connection closed before ack")
 	if not ran then
@@ -561,7 +564,6 @@ end
 
 function Channel:heartbeat(ws)
 	local missed = 0
-	local last_request = ""
 	local co = coroutine.running()
 	while not self.stopping and self.ws == ws do
 		self.hb_co = co
@@ -572,7 +574,7 @@ function Channel:heartbeat(ws)
 		if self.stopping or self.ws ~= ws then
 			return
 		end
-		if last_request ~= "" and self.heartbeat_ack ~= last_request then
+		if self.heartbeat_req ~= "" and self.heartbeat_ack ~= self.heartbeat_req then
 			missed = missed + 1
 		else
 			missed = 0
@@ -581,13 +583,14 @@ function Channel:heartbeat(ws)
 			pcall(ws.close, ws)
 			return
 		end
-		last_request = "ping-" .. bcn.uuid.v7()
-		PING_HEADERS.req_id = last_request
+		local req_id = bcn.uuid.v7()
+		PING_HEADERS.req_id = req_id
 		local enc_ok, ping_raw = pcall(bcn.json.encode, PING_FRAME)
 		PING_HEADERS.req_id = ""
 		if not enc_ok then
 			return
 		end
+		self.heartbeat_req = req_id
 		local sent = pcall(ws.send, ws, ping_raw, false)
 		if not sent then
 			return
@@ -618,7 +621,7 @@ function Channel:read_frames(ws)
 			return
 		end
 		local req_id = frame_request_id(frame)
-		if values.starts(req_id, "ping-") and frame.errcode == 0 then
+		if req_id ~= "" and req_id == self.heartbeat_req and frame.errcode == 0 then
 			self.heartbeat_ack = req_id
 		else
 			local pending = self.pending_acks[req_id]
@@ -689,7 +692,7 @@ function Channel:request_ws(ws, command, body, timeout_ms, phase)
 	end
 	local budget_ms = math.ceil(timeout_ms)
 	local deadline = bcn.monotonic_ms() + budget_ms
-	local request_id = command .. "-" .. bcn.uuid.v7()
+	local request_id = bcn.uuid.v7()
 	local entry = { done = false, waiter = nil, deadline = deadline }
 	self.pending_acks[request_id] = entry
 	local send_ok, send_err = pcall(ws.send, ws, outbound.encode_request(command, request_id, body), false, budget_ms)
@@ -768,7 +771,7 @@ function Channel:prepare_send(request)
 	end
 
 	local batches = values.EMPTY
-	if values.str(request.body) and not values.is_blank(request.body) then
+	if values.str(request.body) and not bcn.text.is_blank(request.body) then
 		local ok_md, split = pcall(markdown.split, request.body, MAX_MARKDOWN_BYTES)
 		if not ok_md then
 			errors.raise_channel("ChannelRejectedError", errors.message(split),

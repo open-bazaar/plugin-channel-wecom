@@ -28,16 +28,13 @@ local MEDIA_RULES = {
 local REQ_HEADERS = { req_id = "" }
 local REQ_FRAME = { cmd = "", headers = REQ_HEADERS, body = nil }
 
-local function path_ext_lower(name)
-	local dot = name:match(".*()%.")
-	if dot and dot > 1 then
-		return name:sub(dot):lower()
-	end
-	return ""
-end
-
 function outbound.media_type_for_filename(filename)
-	local rule = MEDIA_RULES[path_ext_lower(filename)]
+	local base = bcn.path.base(filename)
+	local ext = bcn.path.ext(base)
+	if ext == base then
+		ext = ""
+	end
+	local rule = MEDIA_RULES[ext:lower()]
 	if rule ~= nil then
 		return rule[1], rule[2]
 	end
@@ -110,6 +107,7 @@ local function prepare_attachments_inner(list, prepared)
 		local entry = {
 			descriptor = att,
 			media_type = media_type,
+			relative_path = file.relative_path,
 			size_bytes = file.size_bytes,
 			total_chunks = (file.size_bytes + CHUNK_SIZE - 1) // CHUNK_SIZE,
 			md5 = file.md5,
@@ -156,18 +154,6 @@ function outbound.read_chunk_base64(att, chunk_index)
 		errors.raise("ValueError", "WeCom attachment ended before all chunks were read")
 	end
 	return chunk.data
-end
-
-function outbound.relative_workspace_path(path, workspace)
-	local norm_path = path:gsub("\\", "/")
-	if workspace ~= nil and workspace ~= "" then
-		local norm_ws = workspace:gsub("\\", "/"):gsub("/+$", "")
-		local prefix = norm_ws .. "/"
-		if norm_path:sub(1, #prefix) == prefix then
-			return norm_path:sub(#prefix + 1)
-		end
-	end
-	return norm_path:gsub("^%./", "")
 end
 
 return outbound
