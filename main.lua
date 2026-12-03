@@ -49,8 +49,10 @@ bcn.quit = function()
 	for send_id in pairs(sends) do
 		release_send(send_id)
 	end
-	if instance ~= nil then
-		instance:stop(5)
+	local inst = instance
+	instance = nil
+	if inst ~= nil then
+		inst:stop(5)
 	end
 	quit()
 end

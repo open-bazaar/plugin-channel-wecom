@@ -1,5 +1,4 @@
 -- Connect a WeCom intelligent robot over its single long connection.
--- Matches 0.3 bazaar_contrib_wecom.channel with host-managed decryption and localization.
 local bcn = require "bcn"
 local attachments = require "bcn.attachments"
 local websocket = require "bcn.websocket"

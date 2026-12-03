@@ -1,5 +1,4 @@
 -- Outbound WeCom request encoding and attachment preflight/chunked reading.
--- Matches 0.3 bazaar_contrib_wecom.outbound using bcn.attachments.
 local bcn = require "bcn"
 local files = require "bcn.attachments"
 local errors = require "errors"

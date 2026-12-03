@@ -1,5 +1,4 @@
 -- Call the WeCom native Topics HTTP API with SHA-256 signed tokens.
--- Matches 0.3 bazaar_contrib_wecom.topic_api.
 local bcn = require "bcn"
 local http = require "bcn.http"
 local attachments = require "bcn.attachments"
