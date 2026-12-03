@@ -86,7 +86,7 @@ local function match_fenced_at(text, pos)
 			sp = sp + 1
 		end
 		local c_start = line_pos + sp
-		if text:find(fence, c_start, true) == c_start then
+		if text:sub(c_start, c_start + m_len - 1) == fence then
 			local k = c_start + m_len
 			while k <= stop and (text:byte(k) == 96 or text:byte(k) == 126) do
 				k = k + 1
@@ -114,7 +114,7 @@ local function match_literal_at(text, pos)
 		if fend ~= nil then
 			return fend
 		end
-		if text:find("    ", pos, true) == pos then
+		if text:sub(pos, pos + 3) == "    " then
 			local nl = text:find("\n", pos + 4, true)
 			return nl or n
 		end
@@ -141,25 +141,17 @@ local function match_literal_at(text, pos)
 	elseif b == 33 and text:byte(pos + 1) == 91 or b == 91 then -- ![...](...) or [...] (...)
 		local open_b = b == 33 and (pos + 1) or pos
 		local close_b = text:find("]", open_b + 1, true)
-		if close_b and text:byte(close_b + 1) == 40 then
-			local nl_b = text:find("\n", open_b + 1, true)
-			if not nl_b or nl_b > close_b - 1 then
-				local close_p = text:find(")", close_b + 2, true)
-				if close_p then
-					local nl_p = text:find("\n", close_b + 2, true)
-					if not nl_p or nl_p > close_p - 1 then
-						return close_p
-					end
-				end
+		if close_b and not text:sub(open_b + 1, close_b - 1):find("\n", 1, true)
+			and text:byte(close_b + 1) == 40 then
+			local close_p = text:find(")", close_b + 2, true)
+			if close_p and not text:sub(close_b + 2, close_p - 1):find("\n", 1, true) then
+				return close_p
 			end
 		end
 	elseif b == 60 then -- <...>
 		local close_a = text:find(">", pos + 1, true)
-		if close_a and close_a > pos + 1 then
-			local nl_a = text:find("\n", pos + 1, true)
-			if not nl_a or nl_a > close_a - 1 then
-				return close_a
-			end
+		if close_a and close_a > pos + 1 and not text:sub(pos + 1, close_a - 1):find("\n", 1, true) then
+			return close_a
 		end
 	end
 	return nil
@@ -192,7 +184,7 @@ local function replace_mention_segment(body, ids, mentions, placeholders, placeh
 			for i = 1, #ids do
 				local uid = ids[i]
 				local uend = at + #uid
-				if uend <= len and seg:find(uid, at + 1, true) == at + 1 then
+				if uend <= len and seg:sub(at + 1, uend) == uid then
 					local next_byte = uend < len and seg:byte(uend + 1)
 						or (seg_start + len - 1 < body_len and body:byte(seg_start + len) or nil)
 					if not is_mention_suffix_blocked(next_byte) then
