@@ -1,5 +1,5 @@
 name = "wecom"
-version = "0.4.0-rc.1"
+version = "0.5.0-alpha.1"
 kind = "channel"
 main = "main.lua"
 description = "WeCom smart bots as an agent's channel."
