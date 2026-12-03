@@ -1045,7 +1045,7 @@ local function send_part_locked(self, request, state, batch, is_last, deadline)
 		end
 		batch = table.concat(parts)
 	end
-	if bcn.text.is_blank(batch) and is_last and #state.images > 0 then
+	if is_last and #state.images > 0 and bcn.text.is_blank(batch) then
 		local names = {}
 		for i = 1, #state.attachments do
 			local att = state.attachments[i]
