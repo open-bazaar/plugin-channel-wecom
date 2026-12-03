@@ -1,0 +1,46 @@
+name = "wecom"
+version = "0.4.0-rc.1"
+kind = "channel"
+main = "main.lua"
+description = "WeCom smart bots as an agent's channel."
+
+[permissions]
+network = [
+  "openws.work.weixin.qq.com",
+  "*.work.weixin.qq.com",
+  "qyapi.weixin.qq.com",
+  "*.weixin.qq.com",
+  "*.wedrive.weixin.qq.com",
+  "*.qpic.cn",
+  "*.wework.qpic.cn",
+  "*.wework.qq.com",
+  "*.wxwork.qq.com",
+  "*.cos.ap-guangzhou.myqcloud.com",
+  "*.cos.ap-shanghai.myqcloud.com",
+  "*.cos.ap-beijing.myqcloud.com",
+  "*.cos.ap-chengdu.myqcloud.com",
+  "*.cos.ap-nanjing.myqcloud.com",
+  "*.cos.ap-hongkong.myqcloud.com",
+  "*.cos.ap-singapore.myqcloud.com",
+]
+attachments = true
+env = ["secret"]
+
+[locales]
+en = "locales/en.json"
+zh-CN = "locales/zh-CN.json"
+
+[options.bot_id]
+type = "string"
+required = true
+description = "The Bot ID of the WeCom smart bot."
+
+[options.secret]
+type = "string"
+write_only = true
+description = "The Secret the bot uses for its long connection; secret_env names an environment variable holding it instead."
+
+[options.websocket_url]
+type = "string"
+default = "wss://openws.work.weixin.qq.com"
+description = "The WeCom long connection endpoint."
