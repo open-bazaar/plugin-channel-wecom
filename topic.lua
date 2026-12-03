@@ -1,5 +1,4 @@
--- Project WeCom native topics, posts and replies onto the 0.4 Channel contract.
--- Matches 0.3 bazaar_contrib_wecom.topic.
+-- Project WeCom native topics, posts and replies onto the Channel contract.
 local bcn = require "bcn"
 local errors = require "errors"
 local identity = require "identity"
@@ -49,7 +48,7 @@ local function is_mention_suffix_blocked(b)
 end
 
 -- next_markdown_literal finds the byte span [s, e] of the next Markdown literal
--- starting at or after from_pos, matching 0.3 _MARKDOWN_LITERAL.
+-- starting at or after from_pos.
 local function match_fenced_at(text, pos)
 	local n = #text
 	local spaces = 0
@@ -883,8 +882,8 @@ function TopicConversations:prepare(request, address)
 		parent_reply_id = parent_reply_id,
 		attachments = prepared,
 		members = nil,
-		files = {},
-		images = {},
+		files = file_count > 0 and table.create(file_count, 0) or values.EMPTY,
+		images = image_count > 0 and table.create(image_count, 0) or values.EMPTY,
 	}
 	local prep_n = #prepared
 	local batch_n = #batches

@@ -1,5 +1,4 @@
 -- Name WeCom conversations, native topics, posts and replies.
--- Matches 0.3 bazaar_contrib_wecom.identity exactly.
 local bcn = require "bcn"
 local errors = require "errors"
 local values = require "values"

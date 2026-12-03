@@ -1,70 +1,12 @@
--- Fence-aware Markdown splitter measuring UTF-8 bytes.
--- Matches 0.3 bazaar_contrib_wecom.markdown without intermediate offset/line tables.
+-- Fence-aware Markdown splitter measuring UTF-8 bytes without intermediate offset/line tables.
+local bcn = require "bcn"
 local errors = require "errors"
 local values = require "values"
 
+local text_last_space_end = bcn.text.last_space_end
+local text_trim = bcn.text.trim
+
 local markdown = {}
-
--- Exact UTF-8 widths of Python 3 str.isspace() (29 Unicode codepoints) for fence and boundary scans.
-local function space_width_at(s, pos, limit)
-	local b1 = s:byte(pos)
-	if b1 == 32 or (b1 >= 9 and b1 <= 13) or (b1 >= 28 and b1 <= 31) then
-		return 1
-	end
-	if b1 == 0xC2 and pos < limit then
-		local b2 = s:byte(pos + 1)
-		if b2 == 0x85 or b2 == 0xA0 then
-			return 2
-		end
-	elseif pos + 2 <= limit then
-		if b1 == 0xE3 then
-			if s:byte(pos + 1) == 0x80 and s:byte(pos + 2) == 0x80 then
-				return 3
-			end
-		elseif b1 == 0xE2 then
-			local b2 = s:byte(pos + 1)
-			local b3 = s:byte(pos + 2)
-			if b2 == 0x80 and ((b3 >= 0x80 and b3 <= 0x8A) or b3 == 0xA8 or b3 == 0xA9 or b3 == 0xAF) then
-				return 3
-			elseif b2 == 0x81 and b3 == 0x9F then
-				return 3
-			end
-		elseif b1 == 0xE1 then
-			if s:byte(pos + 1) == 0x9A and s:byte(pos + 2) == 0x80 then
-				return 3
-			end
-		end
-	end
-	return 0
-end
-
-local function space_width_before(s, pos, min_pos)
-	local b = s:byte(pos)
-	if b == 32 or (b >= 9 and b <= 13) or (b >= 28 and b <= 31) then
-		return 1
-	end
-	if b >= 0x80 and b <= 0xAF then
-		if pos - 1 >= min_pos and (b == 0x85 or b == 0xA0) and s:byte(pos - 1) == 0xC2 then
-			return 2
-		end
-		if pos - 2 >= min_pos then
-			local b2 = s:byte(pos - 1)
-			local b1 = s:byte(pos - 2)
-			if b1 == 0xE3 and b2 == 0x80 and b == 0x80 then
-				return 3
-			elseif b1 == 0xE2 then
-				if b2 == 0x80 and ((b >= 0x80 and b <= 0x8A) or b == 0xA8 or b == 0xA9 or b == 0xAF) then
-					return 3
-				elseif b2 == 0x81 and b == 0x9F then
-					return 3
-				end
-			elseif b1 == 0xE1 and b2 == 0x9A and b == 0x80 then
-				return 3
-			end
-		end
-	end
-	return 0
-end
 
 local function is_crlf(b)
 	return b == 10 or b == 13
@@ -90,7 +32,37 @@ local function line_break_width(text, i, limit)
 	return 0
 end
 
+local function find_in_range(text, needle, from_byte, to_byte)
+	local p = text:find(needle, from_byte, true)
+	if p ~= nil and p + #needle - 1 <= to_byte then
+		return p
+	end
+	return nil
+end
+
 local function advance_fence_slice(fence, text, from_byte, to_byte, initial_line_boundary, terminal_line_complete)
+	local next_tick, next_tilde, next_close
+	local tick_checked, tilde_checked = false, false
+
+	local next_marker
+	if fence ~= nil then
+		next_close = find_in_range(text, fence.marker, from_byte, to_byte)
+		next_marker = next_close
+	else
+		tick_checked = true
+		next_tick = find_in_range(text, "```", from_byte, to_byte)
+		tilde_checked = true
+		next_tilde = find_in_range(text, "~~~", from_byte, to_byte)
+		if next_tick ~= nil and next_tilde ~= nil then
+			next_marker = next_tick < next_tilde and next_tick or next_tilde
+		else
+			next_marker = next_tick or next_tilde
+		end
+	end
+	if next_marker == nil then
+		return fence
+	end
+
 	local line_start = from_byte
 	local first_line = true
 	while line_start <= to_byte do
@@ -104,65 +76,61 @@ local function advance_fence_slice(fence, text, from_byte, to_byte, initial_line
 			i = i + 1
 		end
 		local line_end = width > 0 and (i + width - 1) or to_byte
-		local last_line = line_end == to_byte
-		local ends_crlf = is_crlf(text:byte(line_end))
-		local complete = (not first_line or initial_line_boundary)
-			and (ends_crlf or (last_line and terminal_line_complete))
-		if complete then
-			local s_start = line_start
-			while s_start <= line_end do
-				local sw = space_width_at(text, s_start, line_end)
-				if sw == 0 then
-					break
-				end
-				s_start = s_start + sw
-			end
-			if s_start <= line_end then
-				local first_byte = text:byte(s_start)
-				if fence == nil then
-					if first_byte == 96 or first_byte == 126 then -- '`' or '~'
-						local s_end = line_end
-						while s_end > s_start do
-							local sw = space_width_before(text, s_end, s_start)
-							if sw == 0 then
-								break
-							end
-							s_end = s_end - sw
-						end
-						local marker_end = s_start
-						while marker_end <= s_end and text:byte(marker_end) == first_byte do
-							marker_end = marker_end + 1
-						end
-						local marker_len = marker_end - s_start
-						if marker_len >= 3 then
-							local has_backtick = first_byte == 96 and text:find("`", marker_end, true)
-							if not has_backtick or has_backtick > s_end then
+		if line_end >= next_marker then
+			local last_line = line_end == to_byte
+			local ends_crlf = is_crlf(text:byte(line_end))
+			local complete = (not first_line or initial_line_boundary)
+				and (ends_crlf or (last_line and terminal_line_complete))
+			if complete then
+				local trimmed = text_trim(text:sub(line_start, line_end))
+				if #trimmed >= 3 then
+					local first_byte = trimmed:byte(1)
+					if fence == nil then
+						if first_byte == 96 or first_byte == 126 then -- '`' or '~'
+							local _, marker_len = trimmed:find(first_byte == 96 and "^`+" or "^~+")
+							if marker_len >= 3 and (first_byte ~= 96 or not trimmed:find("`", marker_len + 1, true)) then
 								fence = {
-									marker = text:sub(s_start, marker_end - 1),
-									opening = text:sub(s_start, s_end),
+									marker = trimmed:sub(1, marker_len),
+									opening = trimmed,
 								}
+								next_close = nil
 							end
 						end
-					end
-				elseif first_byte == fence.marker:byte(1) then
-					local marker_end = s_start
-					while marker_end <= line_end and text:byte(marker_end) == first_byte do
-						marker_end = marker_end + 1
-					end
-					if marker_end - s_start >= #fence.marker then
-						local rest = marker_end
-						while rest <= line_end do
-							local sw = space_width_at(text, rest, line_end)
-							if sw == 0 then
-								break
-							end
-							rest = rest + sw
-						end
-						if rest > line_end then
+					elseif first_byte == fence.marker:byte(1) and #trimmed >= #fence.marker then
+						if trimmed:find(first_byte == 96 and "^`+$" or "^~+$") ~= nil then
 							fence = nil
+							next_close = nil
 						end
 					end
 				end
+			end
+
+			local pos = line_end + 1
+			if pos > to_byte then
+				return fence
+			end
+			if fence ~= nil then
+				if next_close == nil or next_close < pos then
+					next_close = find_in_range(text, fence.marker, pos, to_byte)
+				end
+				next_marker = next_close
+			else
+				if not tick_checked or (next_tick ~= nil and next_tick < pos) then
+					tick_checked = true
+					next_tick = find_in_range(text, "```", pos, to_byte)
+				end
+				if not tilde_checked or (next_tilde ~= nil and next_tilde < pos) then
+					tilde_checked = true
+					next_tilde = find_in_range(text, "~~~", pos, to_byte)
+				end
+				if next_tick ~= nil and next_tilde ~= nil then
+					next_marker = next_tick < next_tilde and next_tick or next_tilde
+				else
+					next_marker = next_tick or next_tilde
+				end
+			end
+			if next_marker == nil then
+				return fence
 			end
 		end
 		line_start = line_end + 1
@@ -204,12 +172,7 @@ local function preferred_boundary_byte(text, min_byte, end_byte)
 			return last_at
 		end
 	end
-	for pos = last_byte, min_byte, -1 do
-		if space_width_before(text, pos, min_byte) > 0 then
-			return pos + 1
-		end
-	end
-	return nil
+	return text_last_space_end(text, min_byte, last_byte)
 end
 
 local function utf8_floor(text, valid_utf8, pos)
