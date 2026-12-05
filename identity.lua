@@ -6,6 +6,8 @@ local values = require "values"
 local identity = {}
 
 local PROVIDER_PREFIX <const> = "wecom"
+local DEFAULT_WEBSOCKET_URL <const> = "wss://openws.work.weixin.qq.com"
+identity.DEFAULT_WEBSOCKET_URL = DEFAULT_WEBSOCKET_URL
 
 function identity.conversation_thread_id(bot_id, conversation)
 	return PROVIDER_PREFIX .. ":" .. bot_id .. ":" .. conversation
@@ -97,6 +99,50 @@ end
 
 function identity.reply_message_id(post_id, reply_id)
 	return "reply:" .. bcn.url.quote(post_id) .. ":" .. bcn.url.quote(reply_id)
+end
+
+function identity.conversation_key(target, configs)
+	if target.kind ~= "group" or configs == nil or #configs == 0 then
+		return nil
+	end
+	local topic <const> = identity.parse_topic(target.thread_id)
+	local bot_id, chat_id
+	if topic == nil then
+		bot_id, chat_id = identity.parse_provider_thread_id(target.thread_id)
+	else
+		bot_id = topic.bot_id
+	end
+	local endpoint
+	for i = 1, #configs do
+		local cfg <const> = configs[i]
+		local cfg_bot <const> = cfg.bot_id
+		if not values.str(cfg_bot) or cfg_bot == "" then
+			return nil
+		end
+		local ws_url = cfg.websocket_url
+		if values.null(ws_url) or ws_url == "" then
+			ws_url = DEFAULT_WEBSOCKET_URL
+		elseif not values.str(ws_url) or bcn.text.is_blank(ws_url) then
+			return nil
+		end
+		if cfg_bot == bot_id then
+			if endpoint == nil then
+				endpoint = ws_url
+			elseif endpoint ~= ws_url then
+				return nil
+			end
+		end
+	end
+	if endpoint == nil then
+		return nil
+	end
+	if topic == nil then
+		return string.format('[%s, "chat", %s]', bcn.json.encode(endpoint), bcn.json.encode(chat_id))
+	end
+	if topic.post_id == nil then
+		return string.format('[%s, "topic", %s, null]', bcn.json.encode(endpoint), bcn.json.encode(topic.topic_id))
+	end
+	return string.format('[%s, "topic", %s, %s]', bcn.json.encode(endpoint), bcn.json.encode(topic.topic_id), bcn.json.encode(topic.post_id))
 end
 
 return identity

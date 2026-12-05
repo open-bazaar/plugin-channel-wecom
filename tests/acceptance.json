@@ -9,6 +9,7 @@
     "topic-inheritance",
     "direct-secret",
     "attachment-file",
+    "conversation-key",
     "quote-backfill",
     "disconnect"
   ],
