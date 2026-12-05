@@ -213,7 +213,15 @@ func TestLiveWeComE2E(t *testing.T) {
 		a := newWeComBot(v[2], v[3])
 		testedID, topicID := v[0], v[4]
 		scope := func(postID string) channeltest.Target {
-			return channeltest.Target{ID: postID, ProviderThread: topicProviderThread(testedID, topicID, postID)}
+			key := fmt.Sprintf(`[%q, "topic", %q, null]`, wecomWSURL, topicID)
+			if postID != "" {
+				key = fmt.Sprintf(`[%q, "topic", %q, %q]`, wecomWSURL, topicID, postID)
+			}
+			return channeltest.Target{
+				ID:              postID,
+				ProviderThread:  topicProviderThread(testedID, topicID, postID),
+				ConversationKey: key,
+			}
 		}
 		root := scope("")
 		root.ID = "root"

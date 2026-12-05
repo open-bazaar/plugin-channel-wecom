@@ -2,10 +2,11 @@
 local bcn = require "bcn"
 local channel_mod = require "channel"
 local errors = require "errors"
+local identity = require "identity"
 local outbound = require "outbound"
 local values = require "values"
 
-local DEFAULT_WEBSOCKET_URL <const> = "wss://openws.work.weixin.qq.com"
+local DEFAULT_WEBSOCKET_URL <const> = identity.DEFAULT_WEBSOCKET_URL
 
 local instance
 -- send_id -> { parts = ..., prepared = ... }
@@ -84,6 +85,7 @@ bcn.start {
 	identity = guard(function()
 		return current():get_identity()
 	end),
+	conversation_key = identity.conversation_key,
 	dm_address = guard(function(request)
 		return current():dm_address(request)
 	end),
