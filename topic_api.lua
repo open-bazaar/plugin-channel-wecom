@@ -257,7 +257,7 @@ end
 function Client:refresh_token()
 	local timestamp = math.floor(bcn.now() / 1000)
 	local nonce = bcn.uuid.v7():gsub("-", "")
-	local signature = bcn.sha256(self.secret .. self.bot_id .. tostring(timestamp) .. nonce)
+	local signature = bcn.hex.encode(bcn.crypto.sha256(self.secret .. self.bot_id .. tostring(timestamp) .. nonce))
 	local res = self:post("get_token", {
 		bot_id = self.bot_id,
 		time = timestamp,

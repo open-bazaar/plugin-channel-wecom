@@ -82,7 +82,7 @@ local function is_disconnected_event(frame)
 end
 
 local function content_fingerprint(v)
-	return bcn.sha256(bcn.json.encode(v))
+	return bcn.hex.encode(bcn.crypto.sha256(bcn.json.encode(v)))
 end
 
 local function decode_aes_key(raw)
