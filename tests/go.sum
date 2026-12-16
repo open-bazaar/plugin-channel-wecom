@@ -1,4 +1,2 @@
 github.com/coder/websocket v1.8.15 h1:6B2JPeOGlpff2Uz6vOEH1Vzpi0iUz20A+lPVhPHtNUA=
 github.com/coder/websocket v1.8.15/go.mod h1:NX3SzP+inril6yawo5CQXx8+fk145lPDC6pumgx0mVg=
-github.com/yuchanns/moelua v0.1.7-alpha.1 h1:mvN5ogTALQlLkwbK38A01tm+GJRSAssSf+GAM5ze1Ko=
-github.com/yuchanns/moelua v0.1.7-alpha.1/go.mod h1:ezhZR6E+sTXsytPbRMafK4S26Hj3vEYmrehPIf8eFmU=

@@ -672,7 +672,6 @@ function topic.new(agent_id, bot_id, secret, emit, publish)
 		events = { head = 1, tail = 0 },
 		event_waiter = nil,
 		sleep_waiter = nil,
-		chat_record_retry_delays_ms = CHAT_RECORD_RETRY_DELAYS_MS,
 		names = {},
 		roots = {},
 		reviews = {},
@@ -1018,8 +1017,7 @@ function TopicConversations:handle_event(ev)
 end
 
 function TopicConversations:fetch_chat_record(topic_id, post_id, chat_record_id, ev)
-	local delays = self.chat_record_retry_delays_ms or CHAT_RECORD_RETRY_DELAYS_MS
-	local max_attempts <const> = #delays + 1
+	local max_attempts <const> = #CHAT_RECORD_RETRY_DELAYS_MS + 1
 	local last_res
 	for attempt = 1, max_attempts do
 		if self.stopping then
@@ -1048,7 +1046,7 @@ function TopicConversations:fetch_chat_record(topic_id, post_id, chat_record_id,
 			return res, nil, false
 		end
 		if attempt < max_attempts then
-			if not self:sleep_stoppable(delays[attempt]) then
+			if not self:sleep_stoppable(CHAT_RECORD_RETRY_DELAYS_MS[attempt]) then
 				return nil, nil, true
 			end
 		end
