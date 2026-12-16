@@ -126,7 +126,9 @@ bcn.start {
 	request_approval = guard(function(request, timeout_ms)
 		return current():request_approval(request, timeout_ms)
 	end),
-	turn = function() end,
+	turn = guard(function(target, event)
+		current():mark_read(event, target)
+	end),
 	reviewed = guard(function(event)
 		current():forget_review(event)
 	end),

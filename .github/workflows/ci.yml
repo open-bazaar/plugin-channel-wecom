@@ -29,6 +29,9 @@ jobs:
 
       - name: Run Offline Plugin Checks
         uses: open-bazaar/test-bazaar-plugin/offline@v0
+        with:
+          extra-test-dir: tests
+          extra-test-run: TestOffline
 
   e2e:
     name: E2E (WeCom)

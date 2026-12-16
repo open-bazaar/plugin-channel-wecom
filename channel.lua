@@ -230,6 +230,10 @@ function Channel:forget_review(event)
 	self.topics:forget_review(event)
 end
 
+function Channel:mark_read(event, target)
+	self.topics:mark_read(event, target)
+end
+
 function Channel:acquire_send_lock(timeout_ms)
 	if not self.send_locked then
 		self.send_locked = true

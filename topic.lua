@@ -12,7 +12,14 @@ local topic = {}
 local CONTENT_BYTES <const> = 20480
 local SPLIT_BYTES <const> = CONTENT_BYTES - 1024
 local ROOT_MESSAGE_ID <const> = "channel"
+local READ_MARKER <const> = 69
+local REACTION_ACTION_ADD <const> = 1
+local REACTION_TIMEOUT_MS <const> = 10000
+local MAX_CHAT_RECORD_DEPTH <const> = 3
+local CHAT_RECORD_PREFIX <const> = "${inline_chat_record:"
 local RETRY_DELAYS_MS = { 1000, 2000, 4000 }
+local CHAT_RECORD_RETRY_DELAYS_MS = { 3000, 3000, 4000, 5000 }
+local TERMINAL_TURN_TYPES = { completed = true, failed = true, cancelled = true, interrupted = true }
 local EMPTY_BATCH = { "" }
 
 local function copy(t)
@@ -386,6 +393,271 @@ local function creator_of(ev)
 	return { type = 1, id = ev.actor.aibotid, aibotid = ev.actor.aibotid }
 end
 
+local function sanitize_inline(s)
+	if not s:find("[\r\n]") then
+		return s
+	end
+	return bcn.text.trim((s:gsub("[\r\n]+", " ")))
+end
+
+local function format_utc_time(ts)
+	if not values.int(ts) or ts < 0 or ts > 253402300799 then
+		return nil
+	end
+	local sec <const> = ts % 60
+	local rem = ts // 60
+	local min <const> = rem % 60
+	rem = rem // 60
+	local hour <const> = rem % 24
+	local z <const> = (rem // 24) + 719468
+	local era <const> = z // 146097
+	local doe <const> = z - era * 146097
+	local yoe <const> = (doe - doe // 1460 + doe // 36524 - doe // 146096) // 365
+	local y = yoe + era * 400
+	local doy <const> = doe - (365 * yoe + yoe // 4 - yoe // 100)
+	local mp <const> = (5 * doy + 2) // 153
+	local d <const> = doy - (153 * mp + 2) // 5 + 1
+	local m <const> = mp < 10 and (mp + 3) or (mp - 9)
+	if m <= 2 then
+		y = y + 1
+	end
+	return string.format("%04d-%02d-%02d %02d:%02d:%02dZ", y, m, d, hour, min, sec)
+end
+
+local function format_chat_record_sender(from)
+	if not values.map(from) then
+		return "unknown"
+	end
+	if from.type == 2 then
+		return non_empty_str(from.name) and sanitize_inline(from.name) or "unknown"
+	end
+	if non_empty_str(from.id) then
+		return sanitize_inline(from.id)
+	end
+	if non_empty_str(from.name) then
+		return sanitize_inline(from.name)
+	end
+	return "unknown"
+end
+
+local function indent_multiline(text, prefix)
+	if text:find("\r", 1, true) then
+		text = bcn.text.replace(bcn.text.replace(text, "\r\n", "\n"), "\r", "\n")
+	end
+	if not text:find("\n", 1, true) then
+		return text
+	end
+	return bcn.text.replace(text, "\n", "\n" .. prefix)
+end
+
+local function add_chat_record_media(media, kind, label_prefix, state)
+	local raw_name = (values.map(media) and non_empty_str(media.file_name)) and sanitize_inline(media.file_name) or nil
+	local url = (values.map(media) and non_empty_str(media.url)) and media.url or nil
+	if url ~= nil then
+		state[kind] = state[kind] + 1
+		local name = raw_name or ("chat-record-" .. kind .. "-" .. tostring(state[kind]))
+		local entry = {
+			name = name,
+			kind = kind,
+			state = "ready",
+			ref = {
+				kind = "topic",
+				item = {
+					download_url = url,
+					cookie_name = "",
+					cookie_value = "",
+				},
+				name = name,
+				media_kind = kind,
+			},
+		}
+		if state.atts == values.EMPTY then
+			state.atts = { entry }
+		else
+			state.atts[#state.atts + 1] = entry
+		end
+		return "[" .. label_prefix .. ": " .. name .. "]"
+	end
+	if raw_name ~= nil then
+		return "[" .. label_prefix .. ": " .. raw_name .. "]"
+	end
+	return "[" .. label_prefix .. "]"
+end
+
+local format_chat_record_items
+
+local function format_chat_record_entry(entry, depth, state)
+	local sender = format_chat_record_sender(entry["from"])
+	local ts = format_utc_time(entry.send_time)
+	local header = ts ~= nil and ("- " .. sender .. " (" .. ts .. "):") or ("- " .. sender .. ":")
+	local mtype = entry.msgtype
+	if mtype == "text" then
+		local content = (values.map(entry.text) and values.str(entry.text.content)) and entry.text.content or ""
+		if content == "" then
+			return header
+		end
+		return header .. " " .. indent_multiline(content, "  ")
+	end
+	if mtype == "image" then
+		return header .. " " .. add_chat_record_media(entry.image, "image", "Image", state)
+	end
+	if mtype == "file" then
+		return header .. " " .. add_chat_record_media(entry.file, "file", "File", state)
+	end
+	if mtype == "video" then
+		return header .. " " .. add_chat_record_media(entry.video, "video", "Video", state)
+	end
+	if mtype == "mixed" then
+		local sub_items = (values.map(entry.mixed) and values.list(entry.mixed.msg_item))
+			and entry.mixed.msg_item or values.EMPTY
+		local n_sub = #sub_items
+		if n_sub == 0 then
+			return header .. " [Empty mixed message]"
+		end
+		local parts = table.create(n_sub, 0)
+		local pcount = 0
+		for i = 1, n_sub do
+			local sub = sub_items[i]
+			if values.map(sub) then
+				local stype = sub.msgtype
+				if stype == "text" then
+					local content = (values.map(sub.text) and values.str(sub.text.content)) and sub.text.content or ""
+					if content ~= "" then
+						pcount = pcount + 1
+						parts[pcount] = content
+					end
+				elseif stype == "image" then
+					pcount = pcount + 1
+					parts[pcount] = add_chat_record_media(sub.image, "image", "Image", state)
+				elseif non_empty_str(stype) then
+					pcount = pcount + 1
+					parts[pcount] = "[Unsupported message type: " .. sanitize_inline(stype) .. "]"
+				end
+			end
+		end
+		if pcount == 0 then
+			return header .. " [Empty mixed message]"
+		end
+		local joined = pcount == 1 and parts[1] or table.concat(parts, "\n", 1, pcount)
+		return header .. " " .. indent_multiline(joined, "  ")
+	end
+	if mtype == "merged_msg" then
+		if depth >= MAX_CHAT_RECORD_DEPTH then
+			return header .. " [Nested chat record omitted]"
+		end
+		local nested_items = (values.map(entry.merged_msg) and values.list(entry.merged_msg.msg_item))
+			and entry.merged_msg.msg_item or values.EMPTY
+		local nested = format_chat_record_items(nested_items, depth + 1, false, state)
+		if nested:find("\n", 1, true) ~= nil then
+			return header .. "\n  " .. indent_multiline(nested, "  ")
+		end
+		return header .. " " .. nested
+	end
+	local label = non_empty_str(mtype) and sanitize_inline(mtype) or "unknown"
+	return header .. " [Unsupported message type: " .. label .. "]"
+end
+
+format_chat_record_items = function(items, depth, partial, state)
+	if depth > MAX_CHAT_RECORD_DEPTH then
+		return "[Nested chat record omitted]"
+	end
+	local n = values.list(items) and #items or 0
+	if n == 0 then
+		return partial and "[Chat record: media is still processing]" or "[Chat record (empty)]"
+	end
+	local lines = table.create(n + (partial and 3 or 2), 0)
+	local count = 1
+	lines[1] = "[Chat record]"
+	for i = 1, n do
+		local entry = items[i]
+		if values.map(entry) then
+			count = count + 1
+			lines[count] = format_chat_record_entry(entry, depth, state)
+		end
+	end
+	if count == 1 then
+		return partial and "[Chat record: media is still processing]" or "[Chat record (empty)]"
+	end
+	if partial then
+		count = count + 1
+		lines[count] = "- [Some media in chat record is still processing]"
+	end
+	count = count + 1
+	lines[count] = "[/Chat record]"
+	return table.concat(lines, "\n", 1, count)
+end
+
+local function replace_chat_record_tokens(body, records, replacements)
+	local n_records <const> = #records
+	if n_records == 1 then
+		local rec <const> = records[1]
+		local expanded <const> = replacements[rec.placeholder]
+		local token <const> = CHAT_RECORD_PREFIX .. rec.placeholder .. "}"
+		if body:find(token, 1, true) ~= nil then
+			return bcn.text.replace(body, token, expanded)
+		end
+		if expanded ~= "" then
+			return body ~= "" and (body .. "\n" .. expanded) or expanded
+		end
+		return body
+	end
+	local used = table.create(0, n_records)
+	local out
+	local copy_from = 1
+	local scan_pos = 1
+	local len <const> = #body
+	local prefix_len <const> = #CHAT_RECORD_PREFIX
+	while scan_pos <= len do
+		local start_at = body:find(CHAT_RECORD_PREFIX, scan_pos, true)
+		if start_at == nil then
+			break
+		end
+		local close_at = body:find("}", start_at + prefix_len, true)
+		if close_at == nil then
+			break
+		end
+		local ph = body:sub(start_at + prefix_len, close_at - 1)
+		local expanded = replacements[ph]
+		if expanded ~= nil then
+			if out == nil then
+				out = {}
+			end
+			if start_at > copy_from then
+				out[#out + 1] = body:sub(copy_from, start_at - 1)
+			end
+			out[#out + 1] = expanded
+			used[ph] = true
+			copy_from = close_at + 1
+			scan_pos = copy_from
+		else
+			scan_pos = start_at + prefix_len
+		end
+	end
+	if out ~= nil and copy_from <= len then
+		out[#out + 1] = body:sub(copy_from)
+	end
+	local rendered = out ~= nil and table.concat(out) or body
+	local extra
+	for i = 1, n_records do
+		local ph = records[i].placeholder
+		if not used[ph] then
+			used[ph] = true
+			local expanded = replacements[ph]
+			if expanded ~= nil and expanded ~= "" then
+				if extra == nil then
+					extra = {}
+				end
+				extra[#extra + 1] = expanded
+			end
+		end
+	end
+	if extra == nil then
+		return rendered
+	end
+	local suffix = #extra == 1 and extra[1] or table.concat(extra, "\n")
+	return rendered ~= "" and (rendered .. "\n" .. suffix) or suffix
+end
+
 local TopicConversations = {}
 TopicConversations.__index = TopicConversations
 
@@ -399,10 +671,13 @@ function topic.new(agent_id, bot_id, secret, emit, publish)
 		client = topic_api.new(bot_id, secret),
 		events = { head = 1, tail = 0 },
 		event_waiter = nil,
+		sleep_waiter = nil,
+		chat_record_retry_delays_ms = CHAT_RECORD_RETRY_DELAYS_MS,
 		names = {},
 		roots = {},
 		reviews = {},
 		root_threads = {},
+		reading = {},
 		send_locked = false,
 		send_waiters = {},
 		in_flight = 0,
@@ -415,6 +690,7 @@ function TopicConversations:start()
 	self.client:start()
 	self.stopping = false
 	self.events = { head = 1, tail = 0 }
+	self.reading = {}
 	bcn.fork(function()
 		local ok, err = pcall(self.run_worker, self)
 		if not ok and not self.stopping then
@@ -425,10 +701,16 @@ end
 
 function TopicConversations:stop(timeout_ms)
 	self.stopping = true
+	self.reading = {}
 	local waiter = self.event_waiter
 	if waiter ~= nil then
 		self.event_waiter = nil
 		bcn.wakeup(waiter)
+	end
+	local sleep_waiter = self.sleep_waiter
+	if sleep_waiter ~= nil then
+		self.sleep_waiter = nil
+		bcn.wakeup(sleep_waiter)
 	end
 	if self.in_flight > 0 and timeout_ms > 0 then
 		local co = coroutine.running()
@@ -439,6 +721,79 @@ function TopicConversations:stop(timeout_ms)
 		end
 	end
 	self.client:close()
+end
+
+function TopicConversations:sleep_stoppable(delay_ms)
+	if self.stopping then
+		return false
+	end
+	if delay_ms <= 0 then
+		return true
+	end
+	local co = coroutine.running()
+	self.sleep_waiter = co
+	bcn.sleep(math.min(math.ceil(delay_ms), bcn.timer_max_delay_ms), co)
+	if self.sleep_waiter == co then
+		self.sleep_waiter = nil
+	end
+	return not self.stopping
+end
+
+function TopicConversations:mark_read(item, target)
+	if not values.map(item) or not values.map(target) then
+		return
+	end
+	local ptype = values.map(item.payload) and item.payload.type or nil
+	if TERMINAL_TURN_TYPES[ptype] then
+		if next(self.reading) ~= nil then
+			local key = tostring(item.session_id) .. "\0" .. tostring(item.turn_id) .. "\0" .. tostring(target.thread_id)
+			self.reading[key] = nil
+		end
+		return
+	end
+	if self.stopping then
+		return
+	end
+	local ok_addr, address = pcall(identity.parse_topic, target.thread_id)
+	if not ok_addr or address == nil or address.bot_id ~= self.bot_id then
+		return
+	end
+	local post_id, reply_id = identity.parse_topic_message_id(target.reply_to_message_id)
+	if post_id == nil then
+		return
+	end
+	if address.post_id ~= nil and address.post_id ~= post_id then
+		return
+	end
+	local key = tostring(item.session_id) .. "\0" .. tostring(item.turn_id) .. "\0" .. tostring(target.thread_id)
+	if self.reading[key] then
+		return
+	end
+	self.reading[key] = true
+	local topic_id <const> = address.topic_id
+	bcn.fork(function()
+		if self.stopping then
+			return
+		end
+		local ok, err = pcall(
+			self.client.post_emoji,
+			self.client,
+			topic_id,
+			post_id,
+			reply_id,
+			READ_MARKER,
+			REACTION_ACTION_ADD,
+			bcn.monotonic_ms() + REACTION_TIMEOUT_MS
+		)
+		if not ok and not self.stopping then
+			local kind = errors.is(err, "TopicApiError")
+				and ("wecom_topic_" .. tostring(err.code))
+				or errors.class(err)
+			local msg = errors.is(err, "TopicApiError") and err.message or self.client:describe(err)
+			self.publish("channel.reaction.failed", { emoji_type = READ_MARKER },
+				{ kind = kind, message = msg })
+		end
+	end)
 end
 
 function TopicConversations:forget_review(event)
@@ -509,7 +864,9 @@ function TopicConversations:run_worker()
 				if not errors.is(err, "TopicApiError") or not err.transient or attempt > #RETRY_DELAYS_MS or self.stopping then
 					break
 				end
-				bcn.sleep(RETRY_DELAYS_MS[attempt])
+				if not self:sleep_stoppable(RETRY_DELAYS_MS[attempt]) then
+					break
+				end
 			end
 			if not ok and not self.stopping then
 				if errors.is(err, "TopicApiError") then
@@ -660,6 +1017,80 @@ function TopicConversations:handle_event(ev)
 	})
 end
 
+function TopicConversations:fetch_chat_record(topic_id, post_id, chat_record_id, ev)
+	local delays = self.chat_record_retry_delays_ms or CHAT_RECORD_RETRY_DELAYS_MS
+	local max_attempts <const> = #delays + 1
+	local last_res
+	for attempt = 1, max_attempts do
+		if self.stopping then
+			return nil, nil, true
+		end
+		local ok, res = pcall(self.client.chat_record, self.client, topic_id, post_id, chat_record_id)
+		if not ok then
+			if self.stopping then
+				return nil, nil, true
+			end
+			if errors.is(res, "TopicApiError") and res.transient then
+				error(res, 0)
+			end
+			local code = errors.is(res, "TopicApiError") and tostring(res.code) or errors.class(res)
+			local msg = errors.is(res, "TopicApiError") and res.message or self.client:describe(res)
+			self.publish("channel.topic.chat_record_unavailable",
+				{ msgid = ev ~= nil and ev.msgid or nil, chat_record_id = chat_record_id },
+				{ kind = "wecom_topic_" .. code, message = msg })
+			return nil, "[Chat record unavailable]", false
+		end
+		if self.stopping then
+			return nil, nil, true
+		end
+		last_res = res
+		if res.status == 0 then
+			return res, nil, false
+		end
+		if attempt < max_attempts then
+			if not self:sleep_stoppable(delays[attempt]) then
+				return nil, nil, true
+			end
+		end
+	end
+	self.publish("channel.topic.chat_record_partial",
+		{ msgid = ev ~= nil and ev.msgid or nil, chat_record_id = chat_record_id })
+	return last_res, nil, false
+end
+
+function TopicConversations:expand_chat_records(address, item, ev, body, atts)
+	local records = item.inline_chat_record_list
+	if item.is_recalled or records == nil or #records == 0 then
+		return body, atts, false
+	end
+	local post_id = address.post_id or item.post_id
+	local n_records <const> = #records
+	local state = { atts = atts, image = 0, file = 0, video = 0 }
+	local replacements = table.create(0, n_records)
+	local fetched = n_records > 1 and table.create(0, n_records) or nil
+	for i = 1, n_records do
+		local rec <const> = records[i]
+		local cid <const> = rec.chat_record_id
+		local expanded = fetched ~= nil and fetched[cid] or nil
+		if expanded == nil then
+			local res, fallback, stopped = self:fetch_chat_record(address.topic_id, post_id, cid, ev)
+			if stopped then
+				return body, state.atts, true
+			end
+			if res ~= nil then
+				expanded = format_chat_record_items(res.msg_item, 1, res.status == 1, state)
+			else
+				expanded = fallback
+			end
+			if fetched ~= nil then
+				fetched[cid] = expanded
+			end
+		end
+		replacements[rec.placeholder] = expanded
+	end
+	return replace_chat_record_tokens(body, records, replacements), state.atts, false
+end
+
 function TopicConversations:emit_content(address, item, provider_id, ev, opts)
 	local own = item.creator.type == 1 and item.creator.id == self.bot_id
 	if not opts.quiet and own then
@@ -705,6 +1136,11 @@ function TopicConversations:emit_content(address, item, provider_id, ev, opts)
 				media_kind = "image",
 			},
 		}
+	end
+	local stopped
+	body, atts, stopped = self:expand_chat_records(address, item, ev, body, atts)
+	if stopped then
+		return
 	end
 	local edit_version
 	local occurred_at_s = item.create_time

@@ -207,11 +207,97 @@ func creatorID(item map[string]any) string {
 	return ""
 }
 
+func hasEmojiFrom(item map[string]any, emojiType int, botID string) bool {
+	if item == nil {
+		return false
+	}
+	list, _ := item["emoji_list"].([]any)
+	for _, raw := range list {
+		info, _ := raw.(map[string]any)
+		if info == nil {
+			continue
+		}
+		code, ok := info["emoji_type"].(float64)
+		if !ok || int(code) != emojiType {
+			continue
+		}
+		users, _ := info["user_list"].([]any)
+		for _, u := range users {
+			member, _ := u.(map[string]any)
+			if member == nil {
+				continue
+			}
+			for _, k := range []string{"aibotid", "botid"} {
+				if v, _ := member[k].(string); v == botID {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func waitEmoji(ctx context.Context, a *wecomBot, topicID, postID, replyID, botID string, emojiType int) error {
+	var lastErr error
+	for {
+		method, listKey := "topic/get_post_list", "post_list"
+		body := map[string]any{"topic_id": topicID, "type": 0, "post_id_list": []string{postID}}
+		if replyID != "" {
+			method, listKey = "topic/get_reply_list", "reply_list"
+			body = map[string]any{"topic_id": topicID, "post_id": postID, "type": 0, "reply_id_list": []string{replyID}}
+		}
+		res, err := a.call(ctx, method, body)
+		if err != nil {
+			lastErr = err
+		} else {
+			items, _ := res[listKey].([]any)
+			found := false
+			for _, raw := range items {
+				item, _ := raw.(map[string]any)
+				if item == nil {
+					continue
+				}
+				if replyID == "" && fmt.Sprint(item["post_id"]) != postID {
+					continue
+				}
+				if replyID != "" && fmt.Sprint(item["reply_id"]) != replyID {
+					continue
+				}
+				if hasEmojiFrom(item, emojiType, botID) {
+					return nil
+				}
+				found = true
+			}
+			if found {
+				lastErr = fmt.Errorf("emoji_type=%d from %s not present in emoji_list yet", emojiType, botID)
+			} else {
+				lastErr = fmt.Errorf("target item not returned by %s", method)
+			}
+		}
+		select {
+		case <-ctx.Done():
+			if lastErr != nil {
+				return lastErr
+			}
+			return ctx.Err()
+		case <-time.After(time.Second):
+		}
+	}
+}
+
 func TestLiveWeComE2E(t *testing.T) {
+	var (
+		driverBot      *wecomBot
+		testedBotID    string
+		testTopicID    string
+		reactedPostID  string
+		reactedReply   [2]string
+	)
 	channeltest.Run(t, "acceptance.json", func(t *testing.T) channeltest.Driver {
 		v := channeltest.RequireEnv(t, "WECOM_TEST_BOT_ID", "WECOM_TEST_BOT_SECRET", "WECOM_DRIVER_BOT_ID", "WECOM_DRIVER_BOT_SECRET", "WECOM_TEST_TOPIC_ID")
 		a := newWeComBot(v[2], v[3])
 		testedID, topicID := v[0], v[4]
+		driverBot, testedBotID, testTopicID = a, testedID, topicID
 		scope := func(postID string) channeltest.Target {
 			key := fmt.Sprintf(`[%q, "topic", %q, null]`, wecomWSURL, topicID)
 			if postID != "" {
@@ -269,7 +355,13 @@ func TestLiveWeComE2E(t *testing.T) {
 			}
 			// Topics send receipts contain IDs; the accepted content is in the request.
 			item["content"] = body["content"]
-			return normalize(item, target), nil
+			msg := normalize(item, target)
+			if target.ID == "root" && strings.HasPrefix(out.Text, "Open acceptance conversation ") && reactedPostID == "" {
+				reactedPostID = msg.ID
+			} else if target.ID != "root" && strings.HasSuffix(out.Text, " reply") && reactedReply[1] == "" {
+				reactedReply = [2]string{target.ID, msg.ID}
+			}
+			return msg, nil
 		}
 		d.Messages = func(ctx context.Context, target channeltest.Target) ([]channeltest.Message, error) {
 			var out []channeltest.Message
@@ -324,5 +416,25 @@ func TestLiveWeComE2E(t *testing.T) {
 			return cleanup, nil
 		}
 		return d
+	})
+	if driverBot == nil || t.Failed() {
+		return
+	}
+	t.Run("topic-emoji-reaction", func(t *testing.T) {
+		if reactedPostID == "" && reactedReply[1] == "" {
+			t.Skip("no topic post or reply turns recorded")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if reactedPostID != "" {
+			if err := waitEmoji(ctx, driverBot, testTopicID, reactedPostID, "", testedBotID, 69); err != nil {
+				t.Fatalf("post %s missing emoji_type=69 from %s: %v", reactedPostID, testedBotID, err)
+			}
+		}
+		if reactedReply[1] != "" {
+			if err := waitEmoji(ctx, driverBot, testTopicID, reactedReply[0], reactedReply[1], testedBotID, 69); err != nil {
+				t.Fatalf("reply %s/%s missing emoji_type=69 from %s: %v", reactedReply[0], reactedReply[1], testedBotID, err)
+			}
+		}
 	})
 }
