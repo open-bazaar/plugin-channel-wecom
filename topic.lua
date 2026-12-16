@@ -714,10 +714,12 @@ function TopicConversations:mark_read(item, target)
 		return
 	end
 	local thread_id = target.thread_id
+	if thread_id == nil then
+		return
+	end
 	local session_id = item.session_id
 	local tracked = self.reading[turn_id]
-	if tracked ~= nil and tracked.thread_id == thread_id then
-		tracked.session_id = session_id
+	if tracked ~= nil and tracked.session_id == session_id and tracked.threads[thread_id] then
 		return
 	end
 	local ok_addr, address = pcall(identity.parse_topic, thread_id)
@@ -731,11 +733,10 @@ function TopicConversations:mark_read(item, target)
 	if address.post_id ~= nil and address.post_id ~= post_id then
 		return
 	end
-	if tracked ~= nil then
-		tracked.session_id = session_id
-		tracked.thread_id = thread_id
+	if tracked == nil or tracked.session_id ~= session_id then
+		self.reading[turn_id] = { session_id = session_id, threads = { [thread_id] = true } }
 	else
-		self.reading[turn_id] = { session_id = session_id, thread_id = thread_id }
+		tracked.threads[thread_id] = true
 	end
 	local topic_id <const> = address.topic_id
 	bcn.fork(function()
