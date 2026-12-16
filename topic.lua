@@ -1028,26 +1028,33 @@ function TopicConversations:fetch_chat_record(topic_id, post_id, chat_record_id,
 			if self.stopping then
 				return nil, nil, true
 			end
-			if errors.is(res, "TopicApiError") and res.transient then
-				error(res, 0)
+			if errors.is(res, "TopicApiError") and res.transient and attempt < max_attempts then
+				if not self:sleep_stoppable(CHAT_RECORD_RETRY_DELAYS_MS[attempt]) then
+					return nil, nil, true
+				end
+			else
+				if last_res ~= nil then
+					break
+				end
+				local code = errors.is(res, "TopicApiError") and tostring(res.code) or errors.class(res)
+				local msg = errors.is(res, "TopicApiError") and res.message or self.client:describe(res)
+				self.publish("channel.topic.chat_record_unavailable",
+					{ msgid = ev ~= nil and ev.msgid or nil, chat_record_id = chat_record_id },
+					{ kind = "wecom_topic_" .. code, message = msg })
+				return nil, "[Chat record unavailable]", false
 			end
-			local code = errors.is(res, "TopicApiError") and tostring(res.code) or errors.class(res)
-			local msg = errors.is(res, "TopicApiError") and res.message or self.client:describe(res)
-			self.publish("channel.topic.chat_record_unavailable",
-				{ msgid = ev ~= nil and ev.msgid or nil, chat_record_id = chat_record_id },
-				{ kind = "wecom_topic_" .. code, message = msg })
-			return nil, "[Chat record unavailable]", false
-		end
-		if self.stopping then
-			return nil, nil, true
-		end
-		last_res = res
-		if res.status == 0 then
-			return res, nil, false
-		end
-		if attempt < max_attempts then
-			if not self:sleep_stoppable(CHAT_RECORD_RETRY_DELAYS_MS[attempt]) then
+		else
+			if self.stopping then
 				return nil, nil, true
+			end
+			last_res = res
+			if res.status == 0 then
+				return res, nil, false
+			end
+			if attempt < max_attempts then
+				if not self:sleep_stoppable(CHAT_RECORD_RETRY_DELAYS_MS[attempt]) then
+					return nil, nil, true
+				end
 			end
 		end
 	end
