@@ -16,7 +16,7 @@ local READ_MARKER <const> = 69
 local REACTION_ACTION_ADD <const> = 1
 local REACTION_TIMEOUT_MS <const> = 10000
 local MAX_CHAT_RECORD_DEPTH <const> = 3
-local CHAT_RECORD_PREFIX <const> = "${inline_chat_record:"
+local CHAT_RECORD_PATTERN <const> = "%${inline_chat_record:([^}]+)}"
 local RETRY_DELAYS_MS = { 1000, 2000, 4000 }
 local CHAT_RECORD_RETRY_DELAYS_MS = { 3000, 3000, 4000, 5000 }
 local TERMINAL_TURN_TYPES = { completed = true, failed = true, cancelled = true, interrupted = true }
@@ -589,54 +589,14 @@ end
 
 local function replace_chat_record_tokens(body, records, replacements)
 	local n_records <const> = #records
-	if n_records == 1 then
-		local rec <const> = records[1]
-		local expanded <const> = replacements[rec.placeholder]
-		local token <const> = CHAT_RECORD_PREFIX .. rec.placeholder .. "}"
-		if body:find(token, 1, true) ~= nil then
-			return bcn.text.replace(body, token, expanded)
-		end
-		if expanded ~= "" then
-			return body ~= "" and (body .. "\n" .. expanded) or expanded
-		end
-		return body
-	end
 	local used = table.create(0, n_records)
-	local out
-	local copy_from = 1
-	local scan_pos = 1
-	local len <const> = #body
-	local prefix_len <const> = #CHAT_RECORD_PREFIX
-	while scan_pos <= len do
-		local start_at = body:find(CHAT_RECORD_PREFIX, scan_pos, true)
-		if start_at == nil then
-			break
-		end
-		local close_at = body:find("}", start_at + prefix_len, true)
-		if close_at == nil then
-			break
-		end
-		local ph = body:sub(start_at + prefix_len, close_at - 1)
+	local rendered = (body:gsub(CHAT_RECORD_PATTERN, function(ph)
 		local expanded = replacements[ph]
 		if expanded ~= nil then
-			if out == nil then
-				out = {}
-			end
-			if start_at > copy_from then
-				out[#out + 1] = body:sub(copy_from, start_at - 1)
-			end
-			out[#out + 1] = expanded
 			used[ph] = true
-			copy_from = close_at + 1
-			scan_pos = copy_from
-		else
-			scan_pos = start_at + prefix_len
+			return expanded
 		end
-	end
-	if out ~= nil and copy_from <= len then
-		out[#out + 1] = body:sub(copy_from)
-	end
-	local rendered = out ~= nil and table.concat(out) or body
+	end))
 	local extra
 	for i = 1, n_records do
 		local ph = records[i].placeholder
@@ -742,18 +702,25 @@ function TopicConversations:mark_read(item, target)
 	if not values.map(item) or not values.map(target) then
 		return
 	end
+	local turn_id = item.turn_id
 	local ptype = values.map(item.payload) and item.payload.type or nil
 	if TERMINAL_TURN_TYPES[ptype] then
-		if next(self.reading) ~= nil then
-			local key = tostring(item.session_id) .. "\0" .. tostring(item.turn_id) .. "\0" .. tostring(target.thread_id)
-			self.reading[key] = nil
+		if turn_id ~= nil then
+			self.reading[turn_id] = nil
 		end
 		return
 	end
-	if self.stopping then
+	if self.stopping or turn_id == nil then
 		return
 	end
-	local ok_addr, address = pcall(identity.parse_topic, target.thread_id)
+	local thread_id = target.thread_id
+	local session_id = item.session_id
+	local tracked = self.reading[turn_id]
+	if tracked ~= nil and tracked.thread_id == thread_id then
+		tracked.session_id = session_id
+		return
+	end
+	local ok_addr, address = pcall(identity.parse_topic, thread_id)
 	if not ok_addr or address == nil or address.bot_id ~= self.bot_id then
 		return
 	end
@@ -764,11 +731,12 @@ function TopicConversations:mark_read(item, target)
 	if address.post_id ~= nil and address.post_id ~= post_id then
 		return
 	end
-	local key = tostring(item.session_id) .. "\0" .. tostring(item.turn_id) .. "\0" .. tostring(target.thread_id)
-	if self.reading[key] then
-		return
+	if tracked ~= nil then
+		tracked.session_id = session_id
+		tracked.thread_id = thread_id
+	else
+		self.reading[turn_id] = { session_id = session_id, thread_id = thread_id }
 	end
-	self.reading[key] = true
 	local topic_id <const> = address.topic_id
 	bcn.fork(function()
 		if self.stopping then
