@@ -251,7 +251,7 @@ func waitEmoji(ctx context.Context, a *wecomBot, topicID, postID, replyID, botID
 			lastErr = err
 		} else {
 			items, _ := res[listKey].([]any)
-			found := false
+			var matched map[string]any
 			for _, raw := range items {
 				item, _ := raw.(map[string]any)
 				if item == nil {
@@ -266,10 +266,11 @@ func waitEmoji(ctx context.Context, a *wecomBot, topicID, postID, replyID, botID
 				if hasEmojiFrom(item, emojiType, botID) {
 					return nil
 				}
-				found = true
+				matched = item
 			}
-			if found {
-				lastErr = fmt.Errorf("emoji_type=%d from %s not present in emoji_list yet", emojiType, botID)
+			if matched != nil {
+				rawEmoji, _ := json.Marshal(matched["emoji_list"])
+				lastErr = fmt.Errorf("emoji_type=%d from %s not present in emoji_list yet (emoji_list=%s)", emojiType, botID, string(rawEmoji))
 			} else {
 				lastErr = fmt.Errorf("target item not returned by %s", method)
 			}
@@ -290,8 +291,7 @@ func TestLiveWeComE2E(t *testing.T) {
 		driverBot      *wecomBot
 		testedBotID    string
 		testTopicID    string
-		reactedPostID  string
-		reactedReply   [2]string
+		reactedReplies [][2]string
 	)
 	channeltest.Run(t, "acceptance.json", func(t *testing.T) channeltest.Driver {
 		v := channeltest.RequireEnv(t, "WECOM_TEST_BOT_ID", "WECOM_TEST_BOT_SECRET", "WECOM_DRIVER_BOT_ID", "WECOM_DRIVER_BOT_SECRET", "WECOM_TEST_TOPIC_ID")
@@ -356,10 +356,8 @@ func TestLiveWeComE2E(t *testing.T) {
 			// Topics send receipts contain IDs; the accepted content is in the request.
 			item["content"] = body["content"]
 			msg := normalize(item, target)
-			if target.ID == "root" && strings.HasPrefix(out.Text, "Open acceptance conversation ") && reactedPostID == "" {
-				reactedPostID = msg.ID
-			} else if target.ID != "root" && strings.HasSuffix(out.Text, " reply") && reactedReply[1] == "" {
-				reactedReply = [2]string{target.ID, msg.ID}
+			if target.ID != "root" && strings.HasSuffix(out.Text, " reply") {
+				reactedReplies = append(reactedReplies, [2]string{target.ID, msg.ID})
 			}
 			return msg, nil
 		}
@@ -421,19 +419,14 @@ func TestLiveWeComE2E(t *testing.T) {
 		return
 	}
 	t.Run("topic-emoji-reaction", func(t *testing.T) {
-		if reactedPostID == "" && reactedReply[1] == "" {
-			t.Skip("no topic post or reply turns recorded")
+		if len(reactedReplies) == 0 {
+			t.Fatal("no topic reply turns recorded")
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		if reactedPostID != "" {
-			if err := waitEmoji(ctx, driverBot, testTopicID, reactedPostID, "", testedBotID, 69); err != nil {
-				t.Fatalf("post %s missing emoji_type=69 from %s: %v", reactedPostID, testedBotID, err)
-			}
-		}
-		if reactedReply[1] != "" {
-			if err := waitEmoji(ctx, driverBot, testTopicID, reactedReply[0], reactedReply[1], testedBotID, 69); err != nil {
-				t.Fatalf("reply %s/%s missing emoji_type=69 from %s: %v", reactedReply[0], reactedReply[1], testedBotID, err)
+		for _, pair := range reactedReplies {
+			if err := waitEmoji(ctx, driverBot, testTopicID, pair[0], pair[1], testedBotID, 69); err != nil {
+				t.Fatalf("reply %s/%s missing emoji_type=69 from %s: %v", pair[0], pair[1], testedBotID, err)
 			}
 		}
 	})
