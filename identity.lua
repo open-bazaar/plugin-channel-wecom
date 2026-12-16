@@ -101,6 +101,30 @@ function identity.reply_message_id(post_id, reply_id)
 	return "reply:" .. bcn.url.quote(post_id) .. ":" .. bcn.url.quote(reply_id)
 end
 
+function identity.parse_topic_message_id(value)
+	if not values.str(value) or value == "" then
+		return nil, nil
+	end
+	local raw_post = value:match("^post:([^:]+)$")
+	if raw_post ~= nil then
+		local ok_p, post_id = pcall(bcn.url.unquote, raw_post)
+		if not ok_p or post_id == "" then
+			return nil, nil
+		end
+		return post_id, nil
+	end
+	local r_post, r_reply = value:match("^reply:([^:]+):([^:]+)$")
+	if r_post ~= nil then
+		local ok_p, post_id = pcall(bcn.url.unquote, r_post)
+		local ok_r, reply_id = pcall(bcn.url.unquote, r_reply)
+		if not ok_p or not ok_r or post_id == "" or reply_id == "" then
+			return nil, nil
+		end
+		return post_id, reply_id
+	end
+	return nil, nil
+end
+
 function identity.conversation_key(target, configs)
 	if target.kind ~= "group" or configs == nil or #configs == 0 then
 		return nil

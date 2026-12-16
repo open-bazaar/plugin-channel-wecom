@@ -151,6 +151,26 @@ local function parse_mentions(raw)
 	return out or values.EMPTY
 end
 
+local function parse_inline_chat_records(raw)
+	if not values.list(raw) or #raw == 0 then
+		return values.EMPTY
+	end
+	local out
+	for i = 1, #raw do
+		local item = raw[i]
+		if values.map(item) and non_empty_str(item.placeholder) and non_empty_str(item.chat_record_id) then
+			if out == nil then
+				out = {}
+			end
+			out[#out + 1] = {
+				placeholder = item.placeholder,
+				chat_record_id = item.chat_record_id,
+			}
+		end
+	end
+	return out or values.EMPTY
+end
+
 local function parse_content(raw)
 	if not values.map(raw) or not values.int(raw.create_time) then
 		return nil
@@ -168,6 +188,7 @@ local function parse_content(raw)
 		modify_time = values.int(raw.modify_time) and raw.modify_time or 0,
 		inline_file_list = parse_inline_files(raw.inline_file_list),
 		inline_mention_list = parse_mentions(raw.inline_mention_list),
+		inline_chat_record_list = parse_inline_chat_records(raw.inline_chat_record_list),
 		image_list = parse_downloads(raw.image_list),
 	}
 end
@@ -372,6 +393,50 @@ function Client:reply_item(topic_id, post_id, reply_id)
 		end
 	end
 	error(topic_api.error("topic/get_reply_list", "reply_unavailable"), 0)
+end
+
+function Client:post_emoji(topic_id, post_id, reply_id, emoji_type, action, deadline)
+	local body = {
+		topic_id = topic_id,
+		post_id = post_id,
+		emoji_type = emoji_type,
+		action = action,
+	}
+	if non_empty_str(reply_id) then
+		body.reply_id = reply_id
+	end
+	return self:call("topic/post_emoji", body, deadline)
+end
+
+function Client:chat_record(topic_id, post_id, chat_record_id, deadline)
+	local res = self:call("topic/get_chat_record", {
+		topic_id = topic_id,
+		post_id = post_id,
+		chat_record_id = chat_record_id,
+	}, deadline)
+	if not values.int(res.status) or (res.status ~= 0 and res.status ~= 1) then
+		error(topic_api.error("topic/get_chat_record", "invalid_response"), 0)
+	end
+	if not values.null(res.msgtype) and res.msgtype ~= "merged_msg" then
+		error(topic_api.error("topic/get_chat_record", "invalid_response"), 0)
+	end
+	local merged = res.merged_msg
+	local items = values.EMPTY
+	if not values.null(merged) then
+		if not values.map(merged) then
+			error(topic_api.error("topic/get_chat_record", "invalid_response"), 0)
+		end
+		if not values.null(merged.msg_item) then
+			if not values.list(merged.msg_item) then
+				error(topic_api.error("topic/get_chat_record", "invalid_response"), 0)
+			end
+			items = merged.msg_item
+		end
+	end
+	return {
+		status = res.status,
+		msg_item = items,
+	}
 end
 
 function Client:members(topic_id, deadline)
