@@ -2,7 +2,7 @@ github.com/BurntSushi/toml v1.6.0 h1:dRaEfpa2VI55EwlIW72hMRHdWouJeRF7TPYhI+AUQjk
 github.com/BurntSushi/toml v1.6.0/go.mod h1:ukJfTF/6rtPPRCnwkur4qwRxa8vTRFBF0uk2lLoLwho=
 github.com/coder/websocket v1.8.15 h1:6B2JPeOGlpff2Uz6vOEH1Vzpi0iUz20A+lPVhPHtNUA=
 github.com/coder/websocket v1.8.15/go.mod h1:NX3SzP+inril6yawo5CQXx8+fk145lPDC6pumgx0mVg=
-github.com/open-bazaar/test-bazaar-plugin v0.4.14 h1:QriCEMZxiQqZX70aIUNxin5qY6RjPIWbbDJNy4mxmO8=
-github.com/open-bazaar/test-bazaar-plugin v0.4.14/go.mod h1:WuAvXN2pFvVl8xgdC1VmoSxEg9RNbTyPtr8yAEHUOZ0=
+github.com/open-bazaar/test-bazaar-plugin v0.4.15 h1:CD+I81oIxJNASfmdObWS/9UCXNKFuxZBUlzAEQHAO6o=
+github.com/open-bazaar/test-bazaar-plugin v0.4.15/go.mod h1:WuAvXN2pFvVl8xgdC1VmoSxEg9RNbTyPtr8yAEHUOZ0=
 github.com/yuchanns/moelua v0.1.7-alpha.1 h1:mvN5ogTALQlLkwbK38A01tm+GJRSAssSf+GAM5ze1Ko=
 github.com/yuchanns/moelua v0.1.7-alpha.1/go.mod h1:ezhZR6E+sTXsytPbRMafK4S26Hj3vEYmrehPIf8eFmU=
